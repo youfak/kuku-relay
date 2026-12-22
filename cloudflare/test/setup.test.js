@@ -10,8 +10,8 @@ test('一键部署：模板不含真实密钥，云端不依赖本地密钥文�
   assert.equal(read('.dev.vars.example').trim(), 'KUKU_RELAY_KEY=');
   assert.deepEqual(config.secrets.required, ['KUKU_RELAY_KEY']);
   assert.ok(pkg.cloudflare.bindings.KUKU_RELAY_KEY.description);
-  assert.equal(pkg.scripts.deploy, 'wrangler deploy');
-  assert.match(pkg.scripts['deploy:local'], /--secrets-file \.relay-secret\.json/);
+  assert.equal(pkg.scripts.deploy, 'node deploy.js');
+  assert.equal(pkg.scripts['deploy:local'], 'node deploy.js --local-key');
   assert.deepEqual(config.migrations[0].new_sqlite_classes, ['RelayRoom', 'Directory']);
 });
 

@@ -8,10 +8,28 @@
 
 1. 点击按钮，登录 Cloudflare，按提示连接 GitHub 或 GitLab。选择账号、仓库名和未被占用的 Worker 名。Cloudflare 会将本项目的 `cloudflare/` 子目录作为新仓库的根目录。
 2. 在 **Secrets** 中填写并保存 `KUKU_RELAY_KEY`（8～256 个 UTF-8 字节，建议用密码管理器生成至少 32 位随机密钥）。不要放进代码、URL 或普通明文变量。
-3. 保留默认部署命令和 Durable Objects 绑定，点击 **Deploy**。Wrangler 按配置创建两个 SQLite Durable Object 类并应用迁移，不需要另建数据库。首次使用时按提示开通 `workers.dev` 子域名。
+3. 确认部署命令为 `npm run deploy`，保留 Durable Objects 绑定，点击 **Deploy**。Wrangler 按配置创建两个 SQLite Durable Object 类并应用迁移，不需要另建数据库。首次使用时按提示开通 `workers.dev` 子域名。
 4. 打开部署结果中的 **HTTPS 根地址**，确认域名是自己的。输入第 2 步的同一密钥，点击生成并复制导入码，在控制端和被控端导入。页面仅在浏览器内生成，不核对密钥是否正确，也不会回显服务器保存的密钥。导入码等同于密钥，不要公开。
 
 如果未提示填写密钥、节点首页提示未配置或 `/healthz` 返回 503，请到 **Workers & Pages → 你的 Worker → Settings → Variables and Secrets** 添加或更新类型为 **Secret** 的 `KUKU_RELAY_KEY`，保存并部署。模板克隆只包含 Worker；从克隆仓库运行命令时无需再执行 `cd cloudflare`。参见 [Cloudflare 部署按钮说明](https://developers.cloudflare.com/workers/platform/deploy-buttons/)。
+
+## 已有仓库和旧节点升级
+
+**先检查密钥类型，再重新构建。** 如果旧日志出现过密钥明文，请立即换成全新的随机值，并在客户端重新导入。普通文本变量不能当 Secret 使用；构建变量也不是运行时密钥。不要把原值贴进命令、仓库或日志。参见 [Workers Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)。
+
+在 **设置 → 构建 → 构建配置** 中，按实际连接的 Git 仓库选择一行。示例 Worker 名为 `kuku-relay-cf`，请按实际名称修改。
+
+| Git 仓库 | 根目录 | 构建命令 | 部署命令 |
+|---|---|---|---|
+| 一键按钮克隆出的独立 Worker | `/` | 留空 | `npm run deploy` |
+| 完整 kuku-relay 仓库（推荐） | `cloudflare` | 留空 | `npm run deploy -- --name kuku-relay-cf` |
+| 完整仓库且根目录必须为 / | `/` | `npm --prefix cloudflare ci` | `node cloudflare/deploy.js --name kuku-relay-cf` |
+
+已有的 `npx wrangler deploy` 会绕过预检，Git 推送不会自动改写你在控制台保存的命令。切换命令前先确认所部署的分支包含 `deploy.js`。模板克隆出的仓库不会自动同步本项目的新提交。
+
+- 云端部署会先查询目标 Worker 的 Secret 列表，确认存在 `KUKU_RELAY_KEY` 且类型为 `secret_text`，不读取密钥值。缺少权限、名称冲突或找不到 Secret 时停止。全新账号若尚未创建 Worker 和 Secret，请使用上方按钮或本地密钥方式初始化。
+- 预检不会把 Wrangler 原始配置差异打印到 CI；会保留其他运行时变量。不能从 Secret 列表判断值是否正确，部署后仍要检查 `/healthz` 并用客户端验证。
+- `npm run deploy -- --dry-run` 仅验证打包，不查询线上密钥。排查编译错误可运行 `npm run check`。不要用 `deploy:local` 绕过云端预检，它会显式上传本地密钥。
 
 ## 命令行部署（可选）
 
