@@ -37,12 +37,18 @@ The [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) and 
 ## Key Capabilities
 
 - **Memory-Safe & Auditable (`#![forbid(unsafe_code)]`)**: 100% safe Rust with zero subprocess execution, bounded HTTP/WebSocket payloads, and hardened non-root `systemd` / Docker sandboxing.
-- **Mandatory Access Key + End-to-End Encryption**: Every endpoint requires a shared Access Key (`>= 8` characters) verified via constant-time SHA-256 comparison with per-IP brute-force rate limiting (`429`). Payloads are end-to-end encrypted (`X25519 + ChaCha20-Poly1305`) between endpoints so the relay never inspects screen frames or input events.
+- **Private relay authentication and E2EE**: Data channels, registration and signaling require a shared key. Health, capabilities and ping are public probes. Clients encrypt application traffic; the relay checks frame headers without decrypting video or input.
 - **Zero-Login Direct P2P Hole-Punching + Built-in STUN**: Includes a built-in RFC 5389 STUN responder on the same UDP port and real-time rendezvous signaling (`/v1/self-hosted/signal` + `/v1/self-hosted/punch`) so clients connected to a private self-hosted node **without any cloud account login** punch direct LAN / IPv6 / WAN UDP P2P links first ( Make sure both **`<port>/tcp` and `<port>/udp`** are open in your firewall) and fall back seamlessly to relay forwarding on strict Symmetric CGNAT.
 - **Dual-Channel Zero-Copy Transport**: Supports simultaneous separated control (`/v1/relay/{id}`) and media (`/v1/relay/{id}__media`) WebSocket lanes with `8 MiB` socket buffers, `TCP_NODELAY`, Linux BBR tuning, and the `KRP-UDP` datagram fast-path.
 - **Dual Operating Modes (Private Self-Hosted & Community Contributed Pool)**: Run completely air-gapped with a shared `--key` (unlimited bandwidth/sessions, zero cloud telemetry, **`auto_update_enabled = false` strictly OFF by default**), or pass `--enroll-token` from `control-remote.kukuvm.com` to join the community-contributed relay pool with HMAC-SHA256 per-session tickets, JTI anti-replay, and **zero-server-trust dual-Ed25519 signed auto-update** (enabled by default in Contributed Mode using both the Cloud Authority signature and an air-gapped offline cold release key, with session-aware graceful drain, 2-strike automatic rollback, and full owner sovereignty to lock OFF via `--no-auto-update` / `RELAY_AUTO_UPDATE=false` or toggle in Control Center).
 - **NAT & Reverse-Proxy Ready**: Native `--port` and `--public-port` support for NAT VPS environments, plus opt-in `--trust-proxy` for local reverse proxies.
-- **One-Click Quick-Import Code (`kuku-relay://v1/...`)**: Upon node creation or startup (`kuku-relay`, `install.sh --systemd`, and `docker-start.sh`), Private Self-Hosted nodes output a single-line `kuku-relay://v1/...` **Import Code** that can be copied and pasted directly into **KuKu Remote** (alongside password-encrypted `kuku-relay://enc1/...` export/import in client settings).
+- **Quick import**: This fork displays the key and `kuku-relay://v1/...` code only on an interactive terminal by default. Treat the code as a password and keep it out of logs, tickets and screenshots.
+
+### Stability and security (native builds from this fork)
+
+- Supply `KUKU_RELAY_KEY` from a protected environment file for unattended startup. Avoid putting keys in command arguments. Replace sample values with a unique random key and re-import on both devices. The upstream downloads below may not include this fork's changes.
+- A healthy `/healthz` response does not establish external UDP reachability. When UDP binding fails, TCP remains available and `udp_fast_enabled`, `supports_udp_fast` and `supports_stun_udp` are false. Use `--trust-proxy` only with trusted proxies that overwrite incoming forwarding headers.
+- Each HTTP tunnel allows eight concurrent uploads and 16 polls. Each batch is limited to 8 MiB and 4096 frames with a 30-second read timeout. The inbound ready and reorder queues share a 24 MiB / 12288-frame limit. Unacknowledged downloads are limited to 20 MiB / 4096 frames, at most 8 MiB per payload. Rejected batches do not advance the sequence number. These limits are per tunnel, not process-wide. Size `--max-sessions` for your host.
 
 ---
 
@@ -102,8 +108,8 @@ curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/dock
 # Download or use the repository's docker-compose.yml
 curl -fsSL -O https://raw.githubusercontent.com/kukuvm/kuku-relay/main/docker-compose.yml
 
-# Start in Private Self-Hosted Mode (set your own >= 8-char Access Key)
-KUKU_RELAY_KEY="kuku_your_secret_key_here" docker compose up -d
+# Set KUKU_RELAY_KEY in a protected .env file before starting
+docker compose up -d
 
 # Pull latest image & recreate / tear down container + state volume
 docker compose pull && docker compose up -d
@@ -200,6 +206,8 @@ sudo userdel kuku-relay 2>/dev/null || true
 | `--tls-cert` / `RELAY_TLS_CERT` | Optional TLS fullchain PEM path (pair with `--tls-key`; 30s hot-reload) | Unset |
 | `--tls-key` / `RELAY_TLS_KEY` | Optional TLS private key PEM path (pair with `--tls-cert`) | Unset |
 | `--trust-proxy` / `RELAY_TRUST_PROXY` | Honor `X-Forwarded-For` / `X-Real-IP` from local proxy | `false` |
+| `--show-secrets` | Include the key and import code on non-interactive stdout; avoid in collected logs | Off |
+| `--tune-system` | Opt into host-wide Linux network tuning, including BBR if available | Off |
 | `--keygen` | Generate an Ed25519 keypair JSON and exit | — |
 | `--version`, `-V` | Print version and exit | — |
 

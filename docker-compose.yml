@@ -18,7 +18,7 @@ services:
       # Mode A (default): Private Self-Hosted Mode (auto_update_enabled = false)
       # Set your own >= 8 char Access Key before running `docker compose up -d`.
       RELAY_MODE: "${RELAY_MODE:-self-hosted}"
-      KUKU_RELAY_KEY: "${KUKU_RELAY_KEY:-kuku_replace_with_your_key}"
+      KUKU_RELAY_KEY: "${KUKU_RELAY_KEY:?Set a private KUKU_RELAY_KEY before starting}"
       # Mode B: Community Contributed Mode (comment out RELAY_MODE/KUKU_RELAY_KEY above and set below):
       # RELAY_MODE: "contributed"
       # KUKU_ENROLL_TOKEN: "<ENROLL_TOKEN>"

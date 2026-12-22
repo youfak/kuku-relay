@@ -175,6 +175,10 @@ validate_access_key() {
   local val="$1"
   local re='^[A-Za-z0-9._:@+=/-]+$'
   reject_newlines "$val" "Access Key"
+  if [[ "$val" == "kuku_replace_with_your_key" || "$val" == "kuku_your_secret_key_here" ]]; then
+    echo "ERROR: Choose a private access key instead of the example value." >&2
+    exit 1
+  fi
   if (( ${#val} < 8 || ${#val} > 256 )) || [[ ! "$val" =~ $re ]]; then
     echo "ERROR: Invalid Access Key (expected 8..256 chars matching [A-Za-z0-9._:@+=/-])." >&2
     exit 1
@@ -453,6 +457,31 @@ validate_public_ip "$PUBLIC_IP"
 CLOUD_URL="${CLI_CLOUD_URL:-${KUKU_CLOUD_URL:-${KUKU_CLOUD_BASE_URL:-https://control-remote.kukuvm.com}}}"
 CLOUD_URL="${CLOUD_URL%/}"
 
+HOST_TLS_CERT_DIR="${CLI_TLS_CERT_DIR:-${RELAY_TLS_CERT_DIR:-}}"
+if [[ -n "$HOST_TLS_CERT_DIR" ]]; then
+  reject_newlines "$HOST_TLS_CERT_DIR" "TLS cert directory"
+  if [[ ! -d "$HOST_TLS_CERT_DIR" ]]; then
+    echo "ERROR: TLS cert directory '${HOST_TLS_CERT_DIR}' does not exist." >&2
+    exit 1
+  fi
+fi
+
+# 先检查配置。非交互部署不能依靠容器日志取回临时密钥。
+if [[ "$TARGET_MODE" == "self-hosted" ]]; then
+  ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-}}}"
+  if [[ -z "$ACCESS_KEY" && ! -t 1 ]]; then
+    echo "ERROR: Set KUKU_RELAY_KEY for non-interactive installation." >&2
+    exit 1
+  fi
+  ACCESS_KEY="${ACCESS_KEY:-$(generate_key)}"
+  validate_access_key "$ACCESS_KEY"
+else
+  validate_cloud_url "$CLOUD_URL"
+  if [[ -n "$REQ_ENROLL_TOKEN" ]]; then
+    validate_enroll_token "$REQ_ENROLL_TOKEN"
+  fi
+fi
+
 if docker ps -a --format '{{.Names}}' | grep -Fxq "$CONTAINER_NAME"; then
   echo "Replacing existing container ${CONTAINER_NAME}..."
   docker rm -f "$CONTAINER_NAME" >/dev/null
@@ -473,14 +502,12 @@ DOCKER_ARGS=(
 )
 
 if [[ "$TARGET_MODE" == "contributed" ]]; then
-  validate_cloud_url "$CLOUD_URL"
   if [[ -n "$REQ_ENROLL_TOKEN" ]]; then
-    validate_enroll_token "$REQ_ENROLL_TOKEN"
     # Clear stale credentials in volume when explicitly enrolling with a new single-use token
     if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
       docker run --rm -v "${STATE_VOLUME}:/data" --entrypoint rm "$IMAGE_NAME" -f /data/contributed-state.json >/dev/null 2>&1 || true
     fi
-    DOCKER_ARGS+=(-e KUKU_ENROLL_TOKEN="$REQ_ENROLL_TOKEN")
+    DOCKER_ARGS+=(-e KUKU_ENROLL_TOKEN)
   fi
   DOCKER_ARGS+=(
     -v "${STATE_VOLUME}:/data"
@@ -492,37 +519,35 @@ if [[ "$TARGET_MODE" == "contributed" ]]; then
     DOCKER_ARGS+=(-e RELAY_AUTO_UPDATE=false)
   fi
 else
-  ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-$(generate_key)}}}"
-  validate_access_key "$ACCESS_KEY"
   if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
     docker run --rm -v "${STATE_VOLUME}:/data" --entrypoint rm "$IMAGE_NAME" -f /data/contributed-state.json >/dev/null 2>&1 || true
   fi
   DOCKER_ARGS+=(
     -e RELAY_MODE=self-hosted
-    -e KUKU_RELAY_KEY="$ACCESS_KEY"
+    -e KUKU_RELAY_KEY
   )
 fi
 
-HOST_TLS_CERT_DIR="${CLI_TLS_CERT_DIR:-${RELAY_TLS_CERT_DIR:-}}"
 if [[ -n "$HOST_TLS_CERT_DIR" ]]; then
-  reject_newlines "$HOST_TLS_CERT_DIR" "TLS cert directory"
-  if [[ ! -d "$HOST_TLS_CERT_DIR" ]]; then
-    echo "ERROR: TLS cert directory '${HOST_TLS_CERT_DIR}' does not exist." >&2
-    exit 1
-  fi
   DOCKER_ARGS+=(-v "${HOST_TLS_CERT_DIR}:/certs:ro" -e RELAY_TLS_CERT_DIR=/certs)
 fi
 
-docker run "${DOCKER_ARGS[@]}" "$IMAGE_NAME" >/dev/null
+KUKU_RELAY_KEY="${ACCESS_KEY:-}" KUKU_ENROLL_TOKEN="$REQ_ENROLL_TOKEN" \
+  docker run "${DOCKER_ARGS[@]}" "$IMAGE_NAME" >/dev/null
 
+HEALTH_OK=0
 for _ in $(seq 1 30); do
-  if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+  if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+    HEALTH_OK=1
     break
   fi
   sleep 0.25
 done
+if [[ "$HEALTH_OK" -ne 1 ]]; then
+  echo "ERROR: Relay did not pass its health check on port $PORT. Inspect the container locally." >&2
+  exit 1
+fi
 
-docker logs "$CONTAINER_NAME"
 echo "  Container       : ${CONTAINER_NAME}"
 echo "  Mode            : ${TARGET_MODE}"
 if [[ "$TARGET_MODE" == "self-hosted" ]]; then
@@ -532,11 +557,13 @@ if [[ "$TARGET_MODE" == "self-hosted" ]]; then
   fi
   WS_URL="${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}"
   PUBKEY_OPT="${KUKU_RELAY_PUBKEY:-${SELF_HOSTED_PUBKEY_HEX:-}}"
-  IMPORT_CODE="$(build_import_code "$WS_URL" "$ACCESS_KEY" "$PUBKEY_OPT")"
   echo "  WS URL          : ${WS_URL}"
-  echo "  Access Key      : ${ACCESS_KEY}"
-  echo "  Import Code     : ${IMPORT_CODE}"
-  echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
+  if [[ -t 1 ]]; then
+    IMPORT_CODE="$(build_import_code "$WS_URL" "$ACCESS_KEY" "$PUBKEY_OPT")"
+    echo "  Access Key      : ${ACCESS_KEY}"
+    echo "  Import Code     : ${IMPORT_CODE}"
+    echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
+  fi
 fi
 echo "  Manage          : docker logs -f ${CONTAINER_NAME} | docker rm -f ${CONTAINER_NAME} && docker volume rm ${STATE_VOLUME}  # or bash scripts/docker-start.sh --uninstall"
 echo

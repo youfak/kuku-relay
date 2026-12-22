@@ -74,6 +74,8 @@ const CONTROLLER_HOST_JOIN_TIMEOUT_MS: u64 = 7_500;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(12);
 const IP_AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const IP_AUTH_FAIL_LIMIT: u32 = 12;
+const MAX_AUTH_IPS_PER_SHARD: usize = 2048;
+const AUTH_OVERFLOW_BUCKETS: usize = 128;
 #[cfg(not(target_os = "linux"))]
 const SOCKET_BUF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -123,7 +125,7 @@ fn default_true_bool() -> bool {
 /// Credentials and persisted update-guard metadata for running `kuku-relay` in transparent
 /// open-source Community Contributed Mode (`auto_update_enabled` defaults to `true`, with full
 /// owner sovereignty to disable via `--no-auto-update`, `RELAY_AUTO_UPDATE=false`, or Control Center).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ContributedRelayConfig {
     pub node_id: String,
     pub authority_pubkey_hex: String,
@@ -145,7 +147,18 @@ pub struct ContributedRelayConfig {
     pub last_update_status: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+// 配置可能进入错误诊断；只允许显式列出的非敏感字段参与 Debug。
+impl std::fmt::Debug for ContributedRelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContributedRelayConfig")
+            .field("listen_port", &self.listen_port)
+            .field("max_bandwidth_mbps", &self.max_bandwidth_mbps)
+            .field("auto_update_enabled", &self.auto_update_enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct RelayConfig {
     /// Mandatory shared Access Key (`>= 8` chars) in Private Self-Hosted Mode (`contributed == None`).
     pub access_key: Option<String>,
@@ -167,6 +180,17 @@ pub struct RelayConfig {
     /// Optional path to `contributed-state.json` for persisting dynamic `auto_update_enabled`
     /// toggles and 2-strike rollback metadata.
     pub state_file_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayConfig")
+            .field("max_sessions", &self.max_sessions)
+            .field("max_session_kbps", &self.max_session_kbps)
+            .field("trust_proxy", &self.trust_proxy)
+            .field("contributed", &self.contributed)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) enum RelayEndpoint {
@@ -580,6 +604,53 @@ struct PendingStreamPipe {
     created_at_ms: u64,
 }
 
+#[derive(Default)]
+struct AuthFailures {
+    by_ip: HashMap<String, (u32, Instant)>,
+    // 极端高基数时固定数量的桶接管新增来源，保留已跟踪 IP 的独立限流窗口。
+    overflow: HashMap<usize, (u32, Instant)>,
+}
+
+impl AuthFailures {
+    fn bucket(ip: &str) -> usize {
+        hash_shard(ip, SESSION_SHARDS * AUTH_OVERFLOW_BUCKETS) / SESSION_SHARDS
+    }
+
+    fn limited(&self, ip: &str) -> bool {
+        let counter = self.by_ip.get(ip).or_else(|| {
+            if self.overflow.is_empty() {
+                return None;
+            }
+            self.overflow.get(&Self::bucket(ip))
+        });
+        counter.is_some_and(|&(count, start)| {
+            count >= IP_AUTH_FAIL_LIMIT && start.elapsed() < IP_AUTH_FAIL_WINDOW
+        })
+    }
+
+    fn record(&mut self, ip: &str) {
+        let now = Instant::now();
+        let entry = if let Some(entry) = self.by_ip.get_mut(ip) {
+            entry
+        } else if self.by_ip.len() < MAX_AUTH_IPS_PER_SHARD {
+            self.by_ip.entry(ip.to_owned()).or_insert((0, now))
+        } else {
+            self.overflow.entry(Self::bucket(ip)).or_insert((0, now))
+        };
+        if now.duration_since(entry.1) >= IP_AUTH_FAIL_WINDOW {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+
+    fn sweep(&mut self) {
+        let now = Instant::now();
+        self.by_ip.retain(|_, (_, t)| now.duration_since(*t) < IP_AUTH_FAIL_WINDOW);
+        self.overflow.retain(|_, (_, t)| now.duration_since(*t) < IP_AUTH_FAIL_WINDOW);
+    }
+}
+
 pub struct RelayState {
     pub config: RelayConfig,
     expected_key: String,
@@ -612,11 +683,11 @@ pub struct RelayState {
     signal_shards: Vec<RwLock<HashMap<String, LiveSignalHost>>>,
     punch_waiter_shards: Vec<std::sync::Mutex<HashMap<String, PendingPunchWaiter>>>,
     next_signal_conn_id: AtomicU64,
-    ip_auth_shards: Vec<AsyncMutex<HashMap<String, (u32, Instant)>>>,
+    ip_auth_shards: Vec<AsyncMutex<AuthFailures>>,
     jti_shards: Vec<AsyncMutex<HashMap<String, u64>>>,
     meter_shards: Vec<RwLock<HashMap<String, Arc<SessionMeterEntry>>>>,
     tls_acceptor: RwLock<Option<tokio_rustls::TlsAcceptor>>,
-    pub(crate) active_udp_port: std::sync::atomic::AtomicU16,
+    active_udp_port: std::sync::atomic::AtomicU16,
 }
 
 fn hash_shard(key: &str, count: usize) -> usize {
@@ -629,6 +700,11 @@ pub fn validate_access_key(raw: Option<&str>) -> Result<String, String> {
     let clean = raw.map(str::trim).unwrap_or("");
     if clean.is_empty() {
         return Err("Access Key is required (unauthenticated relay startup is disabled)".into());
+    }
+    if matches!(clean, "kuku_replace_with_your_key" | "kuku_your_secret_key_here")
+        || clean.chars().any(char::is_control)
+    {
+        return Err("Access Key must not be a placeholder or contain control characters".into());
     }
     if clean.len() < MIN_ACCESS_KEY_LEN {
         return Err(format!(
@@ -900,7 +976,7 @@ impl RelayState {
             .map(|_| std::sync::Mutex::new(HashMap::new()))
             .collect();
         let ip_auth_shards = (0..SESSION_SHARDS)
-            .map(|_| AsyncMutex::new(HashMap::new()))
+            .map(|_| AsyncMutex::new(AuthFailures::default()))
             .collect();
         let jti_shards = (0..SESSION_SHARDS)
             .map(|_| AsyncMutex::new(HashMap::new()))
@@ -967,7 +1043,7 @@ impl RelayState {
         });
 
         if tokio::runtime::Handle::try_current().is_ok() {
-            spawn_maintenance_sweeper(Arc::clone(&state));
+            spawn_maintenance_sweeper(Arc::downgrade(&state));
         }
 
         Ok(state)
@@ -982,6 +1058,32 @@ impl RelayState {
             .read()
             .map(|g| g.is_some())
             .unwrap_or(false)
+    }
+
+    pub fn udp_enabled(&self) -> bool {
+        self.active_udp_port.load(Ordering::Relaxed) != 0
+    }
+
+    // 统一 HTTP、WS、健康检查的能力快照，端口为 0 时不宣告 UDP 服务。
+    fn capabilities(&self) -> serde_json::Value {
+        let port = self.active_udp_port.load(Ordering::Relaxed);
+        let mut caps = serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "max_parallel_lanes": 8,
+            "supports_raw_stream": true,
+            "supports_udp_fast": port != 0,
+            "supports_stun_udp": port != 0,
+            "supports_p2p_punch": self.config.contributed.is_none(),
+            "supports_diag_speedtest": true,
+            "supports_http_tunnel": true,
+            "tls_enabled": self.is_tls_enabled(),
+            "socket_buf_mb": 0,
+            "effective_session_kbps": self.max_session_kbps,
+        });
+        if port != 0 {
+            caps["udp_port"] = serde_json::json!(port);
+        }
+        caps
     }
 
     pub fn set_tls_pem(&self, cert_pem: &str, key_pem: &str) -> Result<(), String> {
@@ -1009,10 +1111,7 @@ impl RelayState {
         let guard = self.ip_auth_shards[hash_shard(ip, SESSION_SHARDS)]
             .lock()
             .await;
-        if let Some(&(count, started)) = guard.get(ip) {
-            return count >= IP_AUTH_FAIL_LIMIT && started.elapsed() < IP_AUTH_FAIL_WINDOW;
-        }
-        false
+        guard.limited(ip)
     }
 
     async fn record_ip_auth_failure(&self, ip: &str) {
@@ -1022,15 +1121,7 @@ impl RelayState {
         let mut guard = self.ip_auth_shards[hash_shard(ip, SESSION_SHARDS)]
             .lock()
             .await;
-        if guard.len() > 2048 {
-            guard.retain(|_, (_, ts)| ts.elapsed() < IP_AUTH_FAIL_WINDOW);
-        }
-        let entry = guard.entry(ip.to_owned()).or_insert((0, Instant::now()));
-        if entry.1.elapsed() >= IP_AUTH_FAIL_WINDOW {
-            *entry = (1, Instant::now());
-        } else {
-            entry.0 = entry.0.saturating_add(1);
-        }
+        guard.record(ip);
     }
 
     pub fn effective_auto_update_enabled(&self) -> bool {
@@ -1327,12 +1418,13 @@ impl RelayState {
     }
 }
 
-fn spawn_maintenance_sweeper(state: Arc<RelayState>) {
+fn spawn_maintenance_sweeper(state: std::sync::Weak<RelayState>) {
     tokio::spawn(async move {
         let mut iv = tokio::time::interval(Duration::from_secs(10));
         iv.tick().await;
         loop {
             iv.tick().await;
+            let Some(state) = state.upgrade() else { break };
             let now = now_epoch_ms();
             for shard in &state.session_shards {
                 let mut g = shard.lock().await;
@@ -1371,10 +1463,7 @@ fn spawn_maintenance_sweeper(state: Arc<RelayState>) {
                 }
             }
             for shard in &state.ip_auth_shards {
-                let mut g = shard.lock().await;
-                if !g.is_empty() {
-                    g.retain(|_, (_, ts)| ts.elapsed() < IP_AUTH_FAIL_WINDOW);
-                }
+                shard.lock().await.sweep();
             }
             for shard in &state.substream_cancel_shards {
                 if let Ok(mut g) = shard.write()
@@ -1466,7 +1555,6 @@ pub fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<tokio::ne
         socket2::Domain::IPV4
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-    let _ = sock.set_reuse_address(true);
     let _ = sock.set_send_buffer_size(16 * 1024 * 1024);
     let _ = sock.set_recv_buffer_size(16 * 1024 * 1024);
     sock.set_nonblocking(true)?;
@@ -1502,9 +1590,19 @@ pub fn spawn_udp_relay(
     state: Arc<RelayState>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    if let Ok(sa) = udp.local_addr() {
-        state.active_udp_port.store(sa.port(), Ordering::Relaxed);
+    // 在 spawn 前登记，使任务尚未被调度就取消时也能正确注销。
+    struct UdpLease(Arc<RelayState>, u16);
+    impl Drop for UdpLease {
+        fn drop(&mut self) {
+            let _ = self.0.active_udp_port.compare_exchange(
+                self.1, 0, Ordering::Relaxed, Ordering::Relaxed,
+            );
+        }
     }
+    let lease = udp.local_addr().ok().map(|sa| {
+        state.active_udp_port.store(sa.port(), Ordering::Relaxed);
+        UdpLease(Arc::clone(&state), sa.port())
+    });
     const MAGIC: [u8; 2] = *b"KU";
     const PKT_RELAY_BIND: u8 = 0x05;
     const PKT_RELAY_BIND_ACK: u8 = 0x06;
@@ -1736,6 +1834,7 @@ pub fn spawn_udp_relay(
     }
 
     tokio::spawn(async move {
+        let _lease = lease;
         let mut buf = [0u8; 2176];
         let mut echo_win = Instant::now();
         let mut echo_cnt = 0u32;
@@ -1797,10 +1896,18 @@ pub fn normalize_peer_code(raw: &str) -> String {
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct GeneratedKeypair {
     pub private_seed_hex: String,
     pub public_key_hex: String,
+}
+
+impl std::fmt::Debug for GeneratedKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedKeypair")
+            .field("public_key_hex", &self.public_key_hex)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Generates a fresh Ed25519 keypair hex pair using OS CSPRNG.
@@ -2644,7 +2751,7 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
                 "listen_port": listen_port,
                 "arch": updater::current_relay_arch().unwrap_or(std::env::consts::ARCH),
                 "socket_buf_mb": 0,
-                "udp_relay_enabled": true,
+                "udp_relay_enabled": hb_state.udp_enabled(),
                 "max_parallel_lanes": 8,
                 "supports_http_tunnel": true,
                 "tls_enabled": hb_state.is_tls_enabled(),
@@ -3021,7 +3128,7 @@ async fn verify_diag_speedtest_guarded(
 }
 
 fn is_local_or_private_proxy(addr: SocketAddr) -> bool {
-    match addr.ip() {
+    match addr.ip().to_canonical() {
         std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
         std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
     }
@@ -3032,54 +3139,22 @@ fn extract_peer_ip(trust_proxy: bool, headers: &HeaderMap, peer: Option<SocketAd
         for hdr in ["x-forwarded-for", "x-real-ip"] {
             if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok())
                 && let Some(ip) = val.split(',').next().map(str::trim).filter(|s| !s.is_empty())
-                && ip.parse::<std::net::IpAddr>().is_ok()
+                && let Ok(ip) = ip.parse::<std::net::IpAddr>()
             {
-                return (
-                    ip.to_owned(),
-                    peer.map(|a| a.to_string()).unwrap_or_else(|| ip.to_owned()),
-                );
+                let ip = ip.to_canonical().to_string();
+                return (ip.clone(), peer.map(|a| a.to_string()).unwrap_or(ip));
             }
         }
     }
     match peer {
-        Some(addr) => (addr.ip().to_string(), addr.to_string()),
+        Some(addr) => (addr.ip().to_canonical().to_string(), addr.to_string()),
         None => (String::new(), String::new()),
     }
 }
 
-pub(crate) fn capabilities_json_with_tls_and_cap(
-    tls_enabled: bool,
-    udp_port: u16,
-    effective_session_kbps: u32,
-) -> serde_json::Value {
-    let mut obj = serde_json::json!({
-        "protocol_version": PROTOCOL_VERSION,
-        "max_parallel_lanes": 8,
-        "supports_raw_stream": true,
-        "supports_udp_fast": true,
-        "supports_stun_udp": true,
-        "supports_p2p_punch": true,
-        "supports_diag_speedtest": true,
-        "supports_http_tunnel": true,
-        "tls_enabled": tls_enabled,
-        "socket_buf_mb": 0,
-        "effective_session_kbps": effective_session_kbps,
-    });
-    if udp_port > 0
-        && let Some(map) = obj.as_object_mut()
-    {
-        map.insert("udp_port".to_owned(), serde_json::json!(udp_port));
-    }
-    obj
-}
-
-pub(crate) fn capabilities_json_with_tls(tls_enabled: bool, udp_port: u16) -> serde_json::Value {
-    capabilities_json_with_tls_and_cap(tls_enabled, udp_port, 0)
-}
-
 async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
     let draining = state.draining.load(Ordering::Relaxed);
-    let tls_enabled = state.is_tls_enabled();
+    let caps = state.capabilities();
     let mode = if state.config.contributed.is_some() {
         "community_contributed"
     } else {
@@ -3098,7 +3173,7 @@ async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
             "mode": mode,
             "node_id": node_id,
             "draining": draining,
-            "tls_enabled": tls_enabled,
+            "tls_enabled": caps["tls_enabled"],
             "auto_update_enabled": state.effective_auto_update_enabled(),
             "local_auto_update_locked_off": state.local_auto_update_locked_off,
             "last_update_status": state.last_update_status_string(),
@@ -3110,12 +3185,8 @@ async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
             "max_sessions": state.max_sessions,
             "total_bytes_relayed": state.total_bytes_relayed.load(Ordering::Relaxed),
             "udp_migrations_total": state.udp_migrations_total.load(Ordering::Relaxed),
-            "udp_fast_enabled": true,
-            "capabilities": capabilities_json_with_tls_and_cap(
-                tls_enabled,
-                state.active_udp_port.load(Ordering::Relaxed),
-                state.max_session_kbps,
-            ),
+            "udp_fast_enabled": caps["supports_udp_fast"],
+            "capabilities": caps,
         })),
     )
         .into_response()
@@ -3147,11 +3218,7 @@ async fn api_node_cert(State(state): State<Arc<RelayState>>) -> Response {
 async fn api_capabilities(State(state): State<Arc<RelayState>>) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(capabilities_json_with_tls_and_cap(
-            state.is_tls_enabled(),
-            state.active_udp_port.load(Ordering::Relaxed),
-            state.max_session_kbps,
-        )),
+        Json(state.capabilities()),
     )
         .into_response()
 }
@@ -4419,12 +4486,7 @@ async fn ws_relay_upgrade(
             .into_response();
     }
 
-    let caps_str = capabilities_json_with_tls_and_cap(
-        state.is_tls_enabled(),
-        state.active_udp_port.load(Ordering::Relaxed),
-        state.max_session_kbps,
-    )
-    .to_string();
+    let caps_str = state.capabilities().to_string();
     let sid_owned = clean_sid.to_owned();
     let role_owned = role.to_owned();
     let mut resp = ws
@@ -5793,6 +5855,8 @@ mod tests {
 
     #[test]
     fn key_validation_and_unlimited_defaults_work() {
+        assert!(validate_access_key(Some("kuku_replace_with_your_key")).is_err());
+        assert!(validate_access_key(Some("bad\nrelaykey")).is_err());
         assert!(RelayState::try_new(RelayConfig::default()).is_err());
         assert!(
             RelayState::try_new(RelayConfig {
@@ -5813,9 +5877,78 @@ mod tests {
         assert!(!st.verify_key_constant_time("wrong-secret-key"));
 
         let kp = generate_ed25519_keypair();
+        assert!(!format!("{:?}", st.config).contains(&key));
+        assert!(!format!("{kp:?}").contains(&kp.private_seed_hex));
         assert_eq!(kp.private_seed_hex.len(), 64);
         assert_eq!(kp.public_key_hex.len(), 64);
         assert_eq!(normalize_peer_code(" 384 920-174 "), "384920174");
+    }
+
+    #[tokio::test]
+    async fn udp_capabilities_follow_listener_lifetime_even_when_aborted() {
+        let state = RelayState::new(RelayConfig {
+            access_key: Some(generate_access_key()),
+            max_session_kbps: 512,
+            ..Default::default()
+        });
+        let weak = Arc::downgrade(&state);
+        let caps = state.capabilities();
+        assert_eq!(caps["supports_udp_fast"], false);
+        assert_eq!(caps["supports_stun_udp"], false);
+        assert_eq!(caps["effective_session_kbps"], 512);
+        assert!(caps.get("udp_port").is_none());
+        let socket = bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        assert!(bind_tuned_udp_socket(socket.local_addr().unwrap()).is_err());
+        let (tx, rx) = watch::channel(false);
+        let first = spawn_udp_relay(socket, state.clone(), rx.clone());
+        assert_eq!(state.capabilities()["udp_port"], port);
+        assert_eq!(state.capabilities()["supports_stun_udp"], true);
+        let next = bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let next_port = next.local_addr().unwrap().port();
+        let second = spawn_udp_relay(next, state.clone(), rx);
+        first.abort();
+        let _ = first.await;
+        assert_eq!(state.capabilities()["udp_port"], next_port);
+        tx.send(true).unwrap();
+        second.await.unwrap();
+        assert_eq!(state.capabilities(), caps);
+        drop(state);
+        assert!(weak.upgrade().is_none(), "sweeper retained the relay state");
+    }
+
+    #[test]
+    fn auth_failure_tracking_stays_bounded_and_expires() {
+        let mut counters = AuthFailures::default();
+        for i in 0..(MAX_AUTH_IPS_PER_SHARD + 1024) {
+            counters.record(&i.to_string());
+        }
+        assert_eq!(counters.by_ip.len(), MAX_AUTH_IPS_PER_SHARD);
+        assert!(counters.overflow.len() <= AUTH_OVERFLOW_BUCKETS);
+        for _ in 0..IP_AUTH_FAIL_LIMIT {
+            counters.record("overflow");
+            counters.record("0");
+        }
+        assert!(counters.limited("overflow"));
+        assert!(counters.limited("0"));
+        assert!(!counters.limited("1"));
+        let old = Instant::now() - IP_AUTH_FAIL_WINDOW;
+        counters.by_ip.get_mut("0").unwrap().1 = old;
+        counters.overflow.get_mut(&AuthFailures::bucket("overflow")).unwrap().1 = old;
+        counters.sweep();
+        assert!(!counters.limited("overflow"));
+        assert!(!counters.by_ip.contains_key("0"));
+    }
+
+    #[test]
+    fn rate_limit_identity_uses_canonical_ip_addresses() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("::ffff:192.0.2.9"));
+        let peer = Some("127.0.0.1:9000".parse().unwrap());
+        assert_eq!(extract_peer_ip(false, &headers, peer).0, "127.0.0.1");
+        assert_eq!(extract_peer_ip(true, &headers, peer).0, "192.0.2.9");
+        let direct = Some("[::ffff:192.0.2.9]:9000".parse().unwrap());
+        assert_eq!(extract_peer_ip(false, &headers, direct).0, "192.0.2.9");
     }
 
     #[tokio::test]
@@ -6992,7 +7125,7 @@ mod tests {
         let ticket_secret = "contrib_ticket_secret_987654";
 
         // Phase A: Self-Hosted Mode -> `/healthz` is `self_hosted`, `/v1/node/cert` is 404,
-        // `/v1/self-hosted/{announce,peers,signal,punch}` & UDP STUN all work.
+        // HTTP-only service keeps punch signaling but must not advertise UDP.
         {
             let state_sh = RelayState::new(RelayConfig {
                 access_key: Some(secret.into()),
@@ -7015,7 +7148,11 @@ mod tests {
             let hj: serde_json::Value = serde_json::from_str(&body_h).unwrap();
             assert_eq!(hj["mode"], "self_hosted");
             assert_eq!(hj["auto_update_enabled"], false);
-            assert_eq!(hj["capabilities"]["supports_stun_udp"], true);
+            assert_eq!(hj["udp_fast_enabled"], false);
+            assert_eq!(hj["capabilities"]["supports_stun_udp"], false);
+            assert_eq!(hj["capabilities"]["supports_udp_fast"], false);
+            let (_, cap_body) = http_request(port, "GET", "/v1/relay/capabilities", None).await;
+            assert_eq!(hj["capabilities"], serde_json::from_str::<serde_json::Value>(&cap_body).unwrap());
             assert_eq!(hj["capabilities"]["supports_p2p_punch"], true);
             assert_eq!(http_request(port, "GET", "/v1/node/cert", None).await.0, 404);
             assert_eq!(
@@ -7077,6 +7214,9 @@ mod tests {
             assert_eq!(st_h, 200);
             let hj: serde_json::Value = serde_json::from_str(&body_h).unwrap();
             assert_eq!(hj["mode"], "community_contributed");
+            assert_eq!(hj["capabilities"]["supports_p2p_punch"], false);
+            assert_eq!(hj["capabilities"]["supports_stun_udp"], true);
+            assert_eq!(hj["udp_fast_enabled"], true);
             assert_eq!(hj["auto_update_enabled"], true);
             assert_eq!(http_request(port, "GET", "/v1/node/cert", None).await.0, 200);
 

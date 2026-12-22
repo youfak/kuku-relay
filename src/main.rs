@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -257,11 +258,13 @@ fn print_startup_banner(
     bind_addr: SocketAddr,
     public_host: &str,
     public_port_override: Option<u16>,
-    access_key: &str,
-    pubkey_hex: Option<&str>,
-    max_sessions: usize,
-    tls_enabled: bool,
+    visible_key: Option<&str>,
+    state: &RelayState,
 ) {
+    let tls_enabled = state.is_tls_enabled();
+    let max_sessions = state.config.max_sessions;
+    let pubkey_hex = state.config.server_pubkey_hex.as_deref();
+    let udp_status = if state.udp_enabled() { " + KRP-UDP" } else { "" };
     let listen_port = bind_addr.port();
     let external_port = public_port_override.filter(|&p| p > 0).unwrap_or(listen_port);
     let display_ip = match public_host.trim() {
@@ -272,7 +275,6 @@ fn print_startup_banner(
     let http_scheme = if tls_enabled { "https" } else { "http" };
     let ws_url = format!("{ws_scheme}://{display_ip}:{external_port}");
     let https_endpoint = format!("{http_scheme}://{display_ip}:{external_port}");
-    let import_code = build_relay_quick_import_code(None, &ws_url, access_key, pubkey_hex);
     let sessions_label = if max_sessions == 0 {
         "Unlimited".to_owned()
     } else {
@@ -285,7 +287,7 @@ fn print_startup_banner(
     println!("========================================================================");
     println!();
     println!(
-        "  Status          : Running (Dual-Channel {}/{} + KRP-HTTP v1 + KRP-UDP)",
+        "  Status          : Running (Dual-Channel {}/{} + KRP-HTTP v1{udp_status})",
         ws_scheme.to_ascii_uppercase(),
         http_scheme.to_ascii_uppercase()
     );
@@ -303,13 +305,17 @@ fn print_startup_banner(
     println!("  WS/WSS URL      : {ws_url}");
     println!("  HTTP/HTTPS URL  : {https_endpoint}  (Web Remote HTTPS Tunnel Mode)");
     println!("  Host:Port       : {display_ip}:{external_port}");
-    println!("  Access Key      : {access_key}");
     if let Some(pk) = pubkey_hex {
         println!("  Public Key      : {pk}");
     }
-    println!();
-    println!("  Import Code     : {import_code}");
-    println!("                    (Copy & paste directly into KuKu Remote -> Import Relay Code)");
+    if let Some(key) = visible_key {
+        let import_code = build_relay_quick_import_code(None, &ws_url, key, pubkey_hex);
+        println!("  Access Key      : {key}");
+        println!("  Import Code     : {import_code}");
+        println!("                    (Copy & paste directly into KuKu Remote -> Import Relay Code)");
+    } else {
+        println!("  Credentials     : hidden (non-interactive output)");
+    }
     println!();
     println!("  Health Check    : {https_endpoint}/healthz");
     println!();
@@ -370,7 +376,7 @@ fn print_contributed_startup_banner(
     );
     println!("  Max Bandwidth   : {} Mbps", contrib.max_bandwidth_mbps);
     println!("  Session Limit   : {sessions_label}");
-    println!("  Heartbeat URL   : {}", contrib.heartbeat_url);
+    println!("  Heartbeat       : configured");
     println!("  Health Check    : {http_scheme}://{display_ip}:{external_port}/healthz");
     println!();
     println!("========================================================================");
@@ -439,6 +445,8 @@ async fn main() {
                --tls-cert <PATH>        Optional TLS fullchain PEM for single-port WSS + HTTPS mode (or RELAY_TLS_CERT)\n  \
                --tls-key <PATH>         Optional TLS private key PEM for single-port WSS + HTTPS mode (or RELAY_TLS_KEY)\n  \
                --trust-proxy            Honor X-Forwarded-For / X-Real-IP from local reverse proxies\n  \
+               --show-secrets           Include credentials in non-interactive startup output (sensitive)\n  \
+               --tune-system            Linux only: opt in to system-wide network tuning\n  \
                --keygen                 Generate an Ed25519 keypair JSON and exit\n  \
                --version, -V            Print version and exit\n  \
                --help, -h               Show this help message"
@@ -463,7 +471,9 @@ async fn main() {
     }
 
     #[cfg(target_os = "linux")]
-    tune_linux_kernel_net();
+    if has_flag(&args, "--tune-system") {
+        tune_linux_kernel_net();
+    }
 
     let host = non_empty_env("RELAY_HOST").unwrap_or_else(|| "0.0.0.0".to_owned());
     let explicit_port = cli_flag(&args, "--port")
@@ -651,6 +661,7 @@ async fn main() {
         }
     }
 
+    let show_secrets = std::io::stdout().is_terminal() || has_flag(&args, "--show-secrets");
     let access_key_opt = if contributed_cfg_opt.is_some() {
         None
     } else {
@@ -660,7 +671,13 @@ async fn main() {
             .map(str::to_owned)
             .or_else(|| non_empty_env("KUKU_RELAY_KEY"))
             .or_else(|| non_empty_env("SELF_HOSTED_ACCESS_KEY"))
-            .unwrap_or_else(generate_access_key);
+            .unwrap_or_else(|| {
+                if !show_secrets {
+                    eprintln!("FATAL: set KUKU_RELAY_KEY for non-interactive startup, or explicitly use --show-secrets to print a generated key.");
+                    std::process::exit(1);
+                }
+                generate_access_key()
+            });
 
         Some(validate_access_key(Some(&raw_key)).unwrap_or_else(|e| {
             eprintln!("FATAL: {e}");
@@ -750,7 +767,15 @@ async fn main() {
             });
         }
     }
-    let tls_enabled = state.is_tls_enabled();
+    // 先启动 UDP 再上报，避免第一次心跳宣告错误能力。
+    let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
+    let udp_handle = match bind_tuned_udp_socket(local_addr) {
+        Ok(udp) => Some(spawn_udp_relay(udp, std::sync::Arc::clone(&state), udp_stop_rx)),
+        Err(err) => {
+            eprintln!("WARN: UDP bind failed on {local_addr}: {err}; UDP relay and STUN disabled, TCP relay remains available.");
+            None
+        }
+    };
 
     if contributed_cfg_opt.is_some() {
         spawn_contributed_cloud_workers(std::sync::Arc::clone(&state), local_addr.port());
@@ -761,10 +786,6 @@ async fn main() {
         });
     }
 
-    let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
-    let udp_handle = bind_tuned_udp_socket(local_addr)
-        .ok()
-        .map(|udp| spawn_udp_relay(udp, std::sync::Arc::clone(&state), udp_stop_rx));
     let app = build_router(std::sync::Arc::clone(&state));
     let listener = tokio::net::TcpListener::from_std(std_listener)
         .expect("failed to convert std listener to tokio listener");
@@ -783,10 +804,8 @@ async fn main() {
             local_addr,
             &public_ip,
             public_port_override,
-            access_key,
-            server_pubkey_hex.as_deref(),
-            max_sessions,
-            tls_enabled,
+            show_secrets.then_some(access_key),
+            &state,
         );
     }
 

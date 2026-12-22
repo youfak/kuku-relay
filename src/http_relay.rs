@@ -1,7 +1,7 @@
 //! Pure-HTTPS Relay Tunnel (`KRP-HTTP v1`) for Standalone Open-Source `kuku-relay`
 //! (both Private Self-Hosted Access-Key Mode and Community Contributed HMAC-Ticket Mode).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,20 +11,21 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::Message;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path as AxumPath, Query, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, Extension, FromRequest, Path as AxumPath, Query, Request, State,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_core::Stream;
 use serde::Deserialize;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 use crate::{
-    JtiConsumeError, RelayEndpoint, RelayState, SESSION_SHARDS, capabilities_json_with_tls,
-    constant_time_eq, extract_peer_ip, extract_request_token, handle_relay_pair, hash_shard,
-    is_valid_session_id, now_epoch_ms, sha256_bytes, split_substream_sid,
-    verify_access_key_guarded, verify_contributed_hmac_ticket,
+    JtiConsumeError, RelayEndpoint, RelayState, SESSION_SHARDS, constant_time_eq, extract_peer_ip,
+    extract_request_token, handle_relay_pair, hash_shard, is_valid_session_id, now_epoch_ms,
+    sha256_bytes, split_substream_sid, verify_access_key_guarded, verify_contributed_hmac_ticket,
 };
 
 pub(crate) const FRAME_HEADER_LEN: usize = 13;
@@ -33,13 +34,26 @@ pub(crate) const KIND_BINARY: u8 = 0x01;
 pub(crate) const KIND_TEXT: u8 = 0x02;
 pub(crate) const KIND_EOF: u8 = 0xFF;
 
-const MAX_SINGLE_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_UPLINK_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DOWNLINK_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_UPLINK_BATCH_FRAMES: usize = 4096;
+// Web 客户端默认 6 路并发上传、4 路轮询；为重连留少量余量。
+const MAX_ACTIVE_UPLOADS: usize = 8;
+const MAX_ACTIVE_POLLS: usize = 16;
+const UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const UPLINK_FRAME_LIMIT_ERROR: &str = "uplink frame count limit exceeded";
 const MAX_UNACKED_DOWNLINK_BYTES: usize = 20 * 1024 * 1024;
+const MAX_UNACKED_DOWNLINK_FRAMES: usize = 4096;
 const MAX_STREAM_REPLAY_TAIL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STREAM_REPLAY_TAIL_FRAMES: usize = 1024;
 const MAX_COALESCE_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_POLL_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_REORDER_BATCH_WINDOW: u64 = 64;
 const MAX_REORDER_PENDING_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REORDER_PENDING_FRAMES: usize = 8192;
+// 乱序批次不能占满总预算，否则缺失的下一批即使在就绪队列排空后也无法重试。
+const MAX_INBOUND_BYTES: usize = MAX_REORDER_PENDING_BYTES + MAX_UPLINK_BATCH_BYTES;
+const MAX_INBOUND_FRAMES: usize = MAX_REORDER_PENDING_FRAMES + MAX_UPLINK_BATCH_FRAMES;
 const STREAM_ROTATE_AFTER: Duration = Duration::from_secs(75);
 const STREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
 const IDLE_TUNNEL_TIMEOUT_MS: u64 = 40_000;
@@ -57,18 +71,39 @@ struct DownlinkQueueState {
 struct UplinkReorderState {
     expected_batch_seq: u64,
     pending_batches: BTreeMap<u64, Vec<Message>>,
-    pending_bytes: usize,
+    ready: VecDeque<Message>,
+    // 同时统计乱序和就绪消息，移动到就绪队列不重复记账。
+    buffered_bytes: usize,
+    buffered_frames: usize,
+    eof_delivered: bool,
 }
 
-fn batch_message_bytes(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .map(|m| match m {
-            Message::Binary(b) => b.len(),
-            Message::Text(t) => t.len(),
-            _ => 0,
-        })
-        .sum()
+fn message_bytes(message: &Message) -> usize {
+    match message {
+        Message::Binary(b) | Message::Ping(b) | Message::Pong(b) => b.len(),
+        Message::Text(t) => t.len(),
+        Message::Close(_) => 0,
+    }
+}
+
+impl UplinkReorderState {
+    fn pop_ready(&mut self, closed: bool) -> Poll<Option<Message>> {
+        if self.eof_delivered {
+            return Poll::Ready(None);
+        }
+        if let Some(message) = self.ready.pop_front() {
+            self.buffered_bytes -= message_bytes(&message);
+            self.buffered_frames -= 1;
+            self.eof_delivered = matches!(message, Message::Close(_));
+            return Poll::Ready(Some(message));
+        }
+        if closed {
+            // 关闭信号不占队列配额，满队列也能在排空后收到一次 EOF。
+            self.eof_delivered = true;
+            return Poll::Ready(Some(Message::Close(None)));
+        }
+        Poll::Pending
+    }
 }
 
 pub(crate) struct HttpRelayTunnelHub {
@@ -78,13 +113,13 @@ pub(crate) struct HttpRelayTunnelHub {
     down_state: std::sync::Mutex<DownlinkQueueState>,
     down_notify: Notify,
     up_state: std::sync::Mutex<UplinkReorderState>,
-    inbound_tx: mpsc::UnboundedSender<Message>,
-    inbound_rx: AsyncMutex<mpsc::UnboundedReceiver<Message>>,
+    up_notify: Notify,
+    uploads: Semaphore,
+    polls: Semaphore,
 }
 
 impl HttpRelayTunnelHub {
     pub(crate) fn new(token: &str) -> Self {
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         Self {
             token_sha256: sha256_bytes(token.trim().as_bytes()),
             last_client_activity_ms: AtomicU64::new(now_epoch_ms()),
@@ -102,10 +137,14 @@ impl HttpRelayTunnelHub {
             up_state: std::sync::Mutex::new(UplinkReorderState {
                 expected_batch_seq: 1,
                 pending_batches: BTreeMap::new(),
-                pending_bytes: 0,
+                ready: VecDeque::new(),
+                buffered_bytes: 0,
+                buffered_frames: 0,
+                eof_delivered: false,
             }),
-            inbound_tx,
-            inbound_rx: AsyncMutex::new(inbound_rx),
+            up_notify: Notify::new(),
+            uploads: Semaphore::new(MAX_ACTIVE_UPLOADS),
+            polls: Semaphore::new(MAX_ACTIVE_POLLS),
         }
     }
 
@@ -133,15 +172,27 @@ impl HttpRelayTunnelHub {
     }
 
     pub(crate) async fn recv_from_client(&self) -> Option<Message> {
-        let mut rx = self.inbound_rx.lock().await;
-        rx.recv().await
+        loop {
+            // 先登记通知再检查状态，避免检查空队列到挂起之间漏掉入队或关闭通知。
+            let notified = self.up_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut g = self.up_state.lock().ok()?;
+                if let Poll::Ready(message) = g.pop_ready(self.is_closed()) {
+                    return message;
+                }
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn try_recv_from_client(&self) -> Option<Message> {
-        let Ok(mut rx) = self.inbound_rx.try_lock() else {
-            return None;
-        };
-        rx.try_recv().ok()
+        let mut g = self.up_state.try_lock().ok()?;
+        match g.pop_ready(self.is_closed()) {
+            Poll::Ready(message) => message,
+            Poll::Pending => None,
+        }
     }
 
     pub(crate) fn enqueue_downlink(&self, kind: u8, payload: Bytes) -> Result<(), ()> {
@@ -156,9 +207,14 @@ impl HttpRelayTunnelHub {
                 return Err(());
             }
             Self::trim_streamed_replay_tail_locked(&mut g);
-            if g.buffered_bytes.saturating_add(payload.len()) > MAX_UNACKED_DOWNLINK_BYTES {
+            if payload.len() > MAX_DOWNLINK_FRAME_BYTES
+                || g.buffered_bytes.saturating_add(payload.len()) > MAX_UNACKED_DOWNLINK_BYTES
+                || g.frames.len() >= MAX_UNACKED_DOWNLINK_FRAMES
+            {
                 g.peer_closed = true;
                 self.closed.store(true, Ordering::Release);
+                drop(g);
+                self.up_notify.notify_waiters();
                 self.down_notify.notify_waiters();
                 return Err(());
             }
@@ -172,7 +228,9 @@ impl HttpRelayTunnelHub {
     }
 
     fn trim_streamed_replay_tail_locked(g: &mut DownlinkQueueState) {
-        while g.buffered_bytes > MAX_STREAM_REPLAY_TAIL_BYTES {
+        while g.buffered_bytes > MAX_STREAM_REPLAY_TAIL_BYTES
+            || g.frames.len() > MAX_STREAM_REPLAY_TAIL_FRAMES
+        {
             let Some(&(seq, _, _)) = g.frames.front() else {
                 break;
             };
@@ -198,7 +256,11 @@ impl HttpRelayTunnelHub {
         }
     }
 
-    pub(crate) fn ack_downlink(&self, ack_seq: u64) {
+    fn valid_ack(&self, seq: u64) -> bool {
+        seq == 0 || self.down_state.lock().is_ok_and(|g| seq < g.next_seq)
+    }
+
+    fn ack_downlink(&self, ack_seq: u64) {
         if ack_seq == 0 {
             return;
         }
@@ -254,7 +316,8 @@ impl HttpRelayTunnelHub {
         g.poll_cursor_seq = cursor;
 
         let latest_seq = g.next_seq.saturating_sub(1);
-        if g.peer_closed && cursor >= latest_seq {
+        // 轮询响应硬上限为 8 MiB + 一个帧头，最大帧与 EOF 必须分开。
+        if g.peer_closed && cursor >= latest_seq && buf.len() <= MAX_DOWNLINK_FRAME_BYTES {
             append_wire_frame(&mut buf, KIND_EOF, 0, &[]);
             return (Some(Bytes::from(buf)), true);
         }
@@ -270,7 +333,7 @@ impl HttpRelayTunnelHub {
         if let Ok(mut g) = self.down_state.lock() {
             g.peer_closed = true;
         }
-        let _ = self.inbound_tx.send(Message::Close(None));
+        self.up_notify.notify_waiters();
         self.down_notify.notify_waiters();
     }
 
@@ -324,7 +387,7 @@ impl HttpRelayTunnelHub {
         }
 
         let latest_seq = g.next_seq.saturating_sub(1);
-        if g.peer_closed && *cursor_seq >= latest_seq {
+        if g.peer_closed && *cursor_seq >= latest_seq && buf.len() <= MAX_DOWNLINK_FRAME_BYTES {
             append_wire_frame(&mut buf, KIND_EOF, 0, &[]);
             return (Some(Bytes::from(buf)), true, false);
         }
@@ -341,59 +404,52 @@ impl HttpRelayTunnelHub {
         batch_seq: u64,
         messages: Vec<Message>,
     ) -> Result<(), &'static str> {
-        if self.is_closed() {
+        let bytes = messages.iter().map(message_bytes).sum::<usize>();
+        let mut g = self.up_state.lock().map_err(|_| "uplink lock poisoned")?;
+        if self.is_closed() || g.eof_delivered {
             return Err("relay session closed");
         }
-        if batch_seq == 0 {
-            for m in messages {
-                if self.inbound_tx.send(m).is_err() {
-                    return Err("relay host disconnected");
-                }
-            }
+        if batch_seq != 0
+            && (batch_seq < g.expected_batch_seq || g.pending_batches.contains_key(&batch_seq))
+        {
             return Ok(());
         }
-
-        let ready_to_forward = {
-            let Ok(mut g) = self.up_state.lock() else {
-                return Err("uplink lock poisoned");
-            };
-            if batch_seq < g.expected_batch_seq {
-                return Ok(());
-            }
-            if batch_seq > g.expected_batch_seq.saturating_add(MAX_REORDER_BATCH_WINDOW) {
-                return Err("uplink sequence window exceeded");
-            }
-            let mut out = Vec::new();
-            if batch_seq == g.expected_batch_seq {
-                out.extend(messages);
-                g.expected_batch_seq = g.expected_batch_seq.saturating_add(1);
-                loop {
-                    let next_expected = g.expected_batch_seq;
-                    let Some(next_msgs) = g.pending_batches.remove(&next_expected) else {
-                        break;
-                    };
-                    g.pending_bytes = g
-                        .pending_bytes
-                        .saturating_sub(batch_message_bytes(&next_msgs));
-                    out.extend(next_msgs);
-                    g.expected_batch_seq = next_expected.saturating_add(1);
-                }
-            } else if !g.pending_batches.contains_key(&batch_seq) {
-                let bytes = batch_message_bytes(&messages);
-                if g.pending_bytes.saturating_add(bytes) > MAX_REORDER_PENDING_BYTES {
-                    return Err("uplink reorder buffer limit exceeded");
-                }
-                g.pending_bytes = g.pending_bytes.saturating_add(bytes);
-                g.pending_batches.insert(batch_seq, messages);
-            }
-            out
-        };
-
-        for m in ready_to_forward {
-            if self.inbound_tx.send(m).is_err() {
-                return Err("relay host disconnected");
+        let gap = batch_seq.saturating_sub(g.expected_batch_seq);
+        if gap > MAX_REORDER_BATCH_WINDOW || batch_seq == u64::MAX {
+            return Err("uplink sequence window exceeded");
+        }
+        // 在同一临界区对整批做准入、提交和重排。超限时没有部分投递，也不前移序号。
+        let total_bytes = g.buffered_bytes.saturating_add(bytes);
+        let total_frames = g.buffered_frames.saturating_add(messages.len());
+        let pending = gap != 0;
+        if pending
+            && (total_bytes > MAX_REORDER_PENDING_BYTES
+                || total_frames > MAX_REORDER_PENDING_FRAMES)
+        {
+            return Err("uplink reorder buffer limit exceeded");
+        }
+        if total_bytes > MAX_INBOUND_BYTES || total_frames > MAX_INBOUND_FRAMES {
+            return Err("uplink inbound buffer limit exceeded");
+        }
+        g.buffered_bytes = total_bytes;
+        g.buffered_frames = total_frames;
+        if pending {
+            g.pending_batches.insert(batch_seq, messages);
+            return Ok(());
+        }
+        g.ready.extend(messages);
+        if batch_seq != 0 {
+            loop {
+                g.expected_batch_seq += 1;
+                let next = g.expected_batch_seq;
+                let Some(messages) = g.pending_batches.remove(&next) else {
+                    break;
+                };
+                g.ready.extend(messages);
             }
         }
+        drop(g);
+        self.up_notify.notify_waiters();
         Ok(())
     }
 }
@@ -413,19 +469,21 @@ fn encode_control_frame(kind: u8) -> Bytes {
 
 pub(crate) fn decode_uplink_frames(raw: &[u8]) -> Result<Vec<Message>, &'static str> {
     let mut pos = 0usize;
+    let mut frame_count = 0;
     let mut out = Vec::new();
     while pos < raw.len() {
+        // 空帧及不转发的控制帧也消耗解码资源，不能仅按载荷字节数限制。
+        frame_count += 1;
+        if frame_count > MAX_UPLINK_BATCH_FRAMES {
+            return Err(UPLINK_FRAME_LIMIT_ERROR);
+        }
         if raw.len() - pos < FRAME_HEADER_LEN {
             return Err("truncated KRP-HTTP frame header");
         }
         let kind = raw[pos];
-        let len = u32::from_le_bytes([
-            raw[pos + 9],
-            raw[pos + 10],
-            raw[pos + 11],
-            raw[pos + 12],
-        ]) as usize;
-        if len > MAX_SINGLE_FRAME_BYTES {
+        let len = u32::from_le_bytes([raw[pos + 9], raw[pos + 10], raw[pos + 11], raw[pos + 12]])
+            as usize;
+        if len > MAX_UPLINK_BATCH_BYTES {
             return Err("KRP-HTTP frame exceeds maximum allowed size");
         }
         pos += FRAME_HEADER_LEN;
@@ -445,9 +503,7 @@ pub(crate) fn decode_uplink_frames(raw: &[u8]) -> Result<Vec<Message>, &'static 
                 out.push(Message::Binary(Bytes::copy_from_slice(slice)));
             }
             KIND_TEXT => {
-                return Err(
-                    "e2ee_full_required_on_relay: plaintext text frame forbidden on relay",
-                );
+                return Err("e2ee_full_required_on_relay: plaintext text frame forbidden on relay");
             }
             0x03..=0x0F | 0x80..=0xFE => {}
             KIND_EOF => out.push(Message::Close(None)),
@@ -490,6 +546,20 @@ fn tunnel_map_key(session_id: &str, role: &str) -> String {
     format!("{session_id}:{role}")
 }
 
+fn remove_http_tunnel_if_current(
+    tunnels: &mut HashMap<String, Arc<HttpRelayTunnelHub>>,
+    key: &str,
+    hub: &Arc<HttpRelayTunnelHub>,
+) {
+    // 旧连接的定时任务可能晚于同名隧道重连，必须在同一把分片锁内比较并删除。
+    if tunnels
+        .get(key)
+        .is_some_and(|active| Arc::ptr_eq(active, hub))
+    {
+        tunnels.remove(key);
+    }
+}
+
 fn json_err(code: StatusCode, msg: &str) -> Response {
     (code, Json(serde_json::json!({ "error": msg }))).into_response()
 }
@@ -503,14 +573,17 @@ async fn get_or_attach_http_tunnel(
     headers: &HeaderMap,
     peer_addr: Option<SocketAddr>,
     raw_session_id: &str,
-    raw_role: &str,
-    query_token: &str,
+    query: &HttpRelayQuery,
 ) -> Result<Arc<HttpRelayTunnelHub>, Box<Response>> {
+    let query_token = &query.token;
     let clean_sid = raw_session_id.trim();
     if !is_valid_session_id(clean_sid) {
-        return Err(boxed_json_err(StatusCode::BAD_REQUEST, "invalid session_id"));
+        return Err(boxed_json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid session_id",
+        ));
     }
-    let role = raw_role.trim();
+    let role = query.role.trim();
     if role != "controller" && role != "host" {
         return Err(boxed_json_err(
             StatusCode::BAD_REQUEST,
@@ -520,13 +593,20 @@ async fn get_or_attach_http_tunnel(
     let provided = extract_request_token(headers, query_token);
     let map_key = tunnel_map_key(clean_sid, role);
     let h_sidx = hash_shard(&map_key, SESSION_SHARDS);
+    let (observed_ip, _) = extract_peer_ip(state.trust_proxy, headers, peer_addr);
+    if state.is_ip_rate_limited(&observed_ip).await {
+        return Err(boxed_json_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed key attempts; temporarily rate limited",
+        ));
+    }
 
     // Fast path: active HTTP tunnel hub already authenticated for `(clean_sid, role)`.
     {
         let tunnels = state.http_tunnel_shards[h_sidx].lock().await;
         if let Some(existing) = tunnels.get(&map_key) {
             if !existing.verify_token(provided) {
-                let (observed_ip, _) = extract_peer_ip(state.trust_proxy, headers, peer_addr);
+                drop(tunnels);
                 state.record_ip_auth_failure(&observed_ip).await;
                 return Err(boxed_json_err(
                     StatusCode::UNAUTHORIZED,
@@ -536,16 +616,22 @@ async fn get_or_attach_http_tunnel(
             if existing.is_closed() {
                 return Err(boxed_json_err(StatusCode::GONE, "relay session closed"));
             }
+            if !existing.valid_ack(query.ack) {
+                return Err(boxed_json_err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid downlink ack",
+                ));
+            }
             existing.touch_client_activity();
             return Ok(Arc::clone(existing));
         }
     }
 
-    let (observed_ip, _) = extract_peer_ip(state.trust_proxy, headers, peer_addr);
-    if state.is_ip_rate_limited(&observed_ip).await {
+    // 新隧道没有可确认的帧。不要让已失效的请求占用新主会话。
+    if query.ack != 0 {
         return Err(boxed_json_err(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many failed key attempts; temporarily rate limited",
+            StatusCode::BAD_REQUEST,
+            "invalid downlink ack",
         ));
     }
     let (base_sid, substream_tag) = split_substream_sid(clean_sid);
@@ -557,71 +643,77 @@ async fn get_or_attach_http_tunnel(
         ));
     }
 
-    let (verified_peer_tok, max_bytes_grant, ticket_max_kbps) =
-        if let Some(ref contrib) = state.config.contributed {
-            if state.draining.load(Ordering::Relaxed) && !is_substream {
-                return Err(boxed_json_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "relay node is draining",
-                ));
-            }
-            let now = now_epoch_ms();
-            match verify_contributed_hmac_ticket(
-                provided,
-                base_sid,
-                role,
-                &contrib.ticket_secret,
-                now,
-            ) {
-                Ok((kbps, grant_bytes, jti_opt)) => {
-                    let Some((jti, exp)) = jti_opt.filter(|(j, _)| !j.trim().is_empty()) else {
+    let (verified_peer_tok, max_bytes_grant, ticket_max_kbps) = if let Some(ref contrib) =
+        state.config.contributed
+    {
+        if state.draining.load(Ordering::Relaxed) && !is_substream {
+            return Err(boxed_json_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "relay node is draining",
+            ));
+        }
+        let now = now_epoch_ms();
+        match verify_contributed_hmac_ticket(provided, base_sid, role, &contrib.ticket_secret, now)
+        {
+            Ok((kbps, grant_bytes, jti_opt)) => {
+                let Some((jti, exp)) = jti_opt.filter(|(j, _)| !j.trim().is_empty()) else {
+                    state.record_ip_auth_failure(&observed_ip).await;
+                    return Err(boxed_json_err(
+                        StatusCode::UNAUTHORIZED,
+                        "relay ticket missing mandatory jti",
+                    ));
+                };
+                let jti_key = format!("http:{}:{jti}", substream_tag.unwrap_or("main"));
+                match state.try_consume_jti(jti_key, exp, now).await {
+                    Ok(()) => {}
+                    Err(JtiConsumeError::ReplayBlocked) => {
+                        let tunnels = state.http_tunnel_shards[h_sidx].lock().await;
+                        if let Some(existing) = tunnels.get(&map_key)
+                            && existing.verify_token(provided)
+                            && !existing.is_closed()
+                        {
+                            existing.touch_client_activity();
+                            return Ok(Arc::clone(existing));
+                        }
+                        drop(tunnels);
                         state.record_ip_auth_failure(&observed_ip).await;
                         return Err(boxed_json_err(
                             StatusCode::UNAUTHORIZED,
-                            "relay ticket missing mandatory jti",
+                            "relay ticket already consumed (replay blocked)",
                         ));
-                    };
-                    let jti_key = format!("http:{}:{jti}", substream_tag.unwrap_or("main"));
-                    match state.try_consume_jti(jti_key, exp, now).await {
-                        Ok(()) => {}
-                        Err(JtiConsumeError::ReplayBlocked) => {
-                            let tunnels = state.http_tunnel_shards[h_sidx].lock().await;
-                            if let Some(existing) = tunnels.get(&map_key)
-                                && existing.verify_token(provided)
-                                && !existing.is_closed()
-                            {
-                                existing.touch_client_activity();
-                                return Ok(Arc::clone(existing));
-                            }
-                            drop(tunnels);
-                            state.record_ip_auth_failure(&observed_ip).await;
-                            return Err(boxed_json_err(
-                                StatusCode::UNAUTHORIZED,
-                                "relay ticket already consumed (replay blocked)",
-                            ));
-                        }
-                        Err(JtiConsumeError::CacheSaturated) => {
-                            return Err(boxed_json_err(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "relay anti-replay cache saturated",
-                            ));
-                        }
                     }
-                    (provided.to_owned(), grant_bytes, kbps)
+                    Err(JtiConsumeError::CacheSaturated) => {
+                        return Err(boxed_json_err(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "relay anti-replay cache saturated",
+                        ));
+                    }
                 }
-                Err(reason) => {
-                    state.record_ip_auth_failure(&observed_ip).await;
-                    return Err(boxed_json_err(StatusCode::UNAUTHORIZED, &reason));
-                }
+                (provided.to_owned(), grant_bytes, kbps)
             }
-        } else {
-            if let Some(resp) =
-                verify_access_key_guarded(state, headers, query_token, &observed_ip).await
-            {
-                return Err(Box::new(resp));
+            Err(reason) => {
+                state.record_ip_auth_failure(&observed_ip).await;
+                return Err(boxed_json_err(StatusCode::UNAUTHORIZED, &reason));
             }
-            (state.expected_key.clone(), 0, 0)
-        };
+        }
+    } else {
+        if let Some(resp) =
+            verify_access_key_guarded(state, headers, query_token, &observed_ip).await
+        {
+            return Err(Box::new(resp));
+        }
+        (state.expected_key.clone(), 0, 0)
+    };
+
+    if !is_substream
+        && state.max_sessions > 0
+        && state.active_sessions.load(Ordering::Relaxed) >= state.max_sessions
+    {
+        return Err(boxed_json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "max_sessions ceiling reached",
+        ));
+    }
 
     if is_substream {
         if !state.try_register_substream(base_sid, clean_sid) {
@@ -634,16 +726,6 @@ async fn get_or_attach_http_tunnel(
         state.mark_primary_registered(base_sid);
     }
 
-    if !is_substream
-        && state.max_sessions > 0
-        && state.active_sessions.load(Ordering::Relaxed) >= state.max_sessions
-    {
-        return Err(boxed_json_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "max_sessions ceiling reached",
-        ));
-    }
-
     let mut tunnels = state.http_tunnel_shards[h_sidx].lock().await;
     if let Some(existing) = tunnels.get(&map_key) {
         if !existing.verify_token(provided) {
@@ -651,6 +733,9 @@ async fn get_or_attach_http_tunnel(
                 StatusCode::UNAUTHORIZED,
                 "invalid relay session or role token",
             ));
+        }
+        if existing.is_closed() {
+            return Err(boxed_json_err(StatusCode::GONE, "relay session closed"));
         }
         existing.touch_client_activity();
         return Ok(Arc::clone(existing));
@@ -685,29 +770,26 @@ async fn get_or_attach_http_tunnel(
         tick.tick().await;
         loop {
             tick.tick().await;
-            if hub_idle.is_closed() {
-                break;
+            if !hub_idle.is_closed() && !hub_idle.is_idle_expired(now_epoch_ms()) {
+                continue;
             }
-            if hub_idle.is_idle_expired(now_epoch_ms()) {
-                hub_idle.close_from_client();
-                break;
+            // 等锁期间活跃请求可能已刷新超时，锁内重新判断再回收。
+            let mut tunnels = state_idle.http_tunnel_shards[h_sidx].lock().await;
+            if !hub_idle.is_closed() && !hub_idle.is_idle_expired(now_epoch_ms()) {
+                continue;
             }
+            remove_http_tunnel_if_current(&mut tunnels, &map_key, &hub_idle);
+            drop(tunnels);
+            hub_idle.close_from_client();
+            break;
         }
-        state_idle.http_tunnel_shards[h_sidx]
-            .lock()
-            .await
-            .remove(&map_key);
     });
 
     Ok(hub)
 }
 
 fn apply_unbuffered_binary_headers(state: &RelayState, resp: &mut Response) {
-    let caps_str = capabilities_json_with_tls(
-        state.is_tls_enabled(),
-        state.active_udp_port.load(Ordering::Relaxed),
-    )
-    .to_string();
+    let caps_str = state.capabilities().to_string();
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -738,16 +820,7 @@ async fn api_http_relay_down_stream(
     Query(q): Query<HttpRelayQuery>,
 ) -> Response {
     let peer_addr = connect.map(|Extension(ConnectInfo(a))| a);
-    let hub = match get_or_attach_http_tunnel(
-        &state,
-        &headers,
-        peer_addr,
-        &session_id,
-        &q.role,
-        &q.token,
-    )
-    .await
-    {
+    let hub = match get_or_attach_http_tunnel(&state, &headers, peer_addr, &session_id, &q).await {
         Ok(h) => h,
         Err(resp) => return *resp,
     };
@@ -755,10 +828,15 @@ async fn api_http_relay_down_stream(
     let my_epoch = hub.claim_stream_epoch();
     let mut cursor_seq = q.ack;
 
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    // 限制慢读端在重放窗口之外额外持有的整帧副本。
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
     tokio::spawn(async move {
         let opened_at = Instant::now();
-        if tx.send(Ok(encode_control_frame(KIND_KEEPALIVE))).await.is_err() {
+        if tx
+            .send(Ok(encode_control_frame(KIND_KEEPALIVE)))
+            .await
+            .is_err()
+        {
             return;
         }
         loop {
@@ -815,18 +893,12 @@ async fn api_http_relay_poll(
     Query(q): Query<HttpRelayQuery>,
 ) -> Response {
     let peer_addr = connect.map(|Extension(ConnectInfo(a))| a);
-    let hub = match get_or_attach_http_tunnel(
-        &state,
-        &headers,
-        peer_addr,
-        &session_id,
-        &q.role,
-        &q.token,
-    )
-    .await
-    {
+    let hub = match get_or_attach_http_tunnel(&state, &headers, peer_addr, &session_id, &q).await {
         Ok(h) => h,
         Err(resp) => return *resp,
+    };
+    let Ok(_permit) = hub.polls.try_acquire() else {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "too many concurrent polls");
     };
     hub.ack_downlink(q.ack);
     if q.rewind != 0 {
@@ -842,7 +914,8 @@ async fn api_http_relay_poll(
         notified.as_mut().enable();
 
         let chunk_opt = if q.claim != 0 {
-            hub.claim_poll_downlink_chunk(q.ack, MAX_POLL_RESPONSE_BYTES).0
+            hub.claim_poll_downlink_chunk(q.ack, MAX_POLL_RESPONSE_BYTES)
+                .0
         } else {
             hub.drain_downlink_chunk(&mut cursor_seq, None, MAX_POLL_RESPONSE_BYTES)
                 .0
@@ -872,34 +945,40 @@ async fn api_http_relay_poll(
 
 async fn api_http_relay_uplink(
     State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(session_id): AxumPath<String>,
     Query(q): Query<HttpRelayQuery>,
-    body: Bytes,
+    request: Request,
 ) -> Response {
+    // 先完成认证和端点绑定，再分配请求体；旧上传完成时只会触及原来的 Hub。
     let peer_addr = connect.map(|Extension(ConnectInfo(a))| a);
-    let hub = match get_or_attach_http_tunnel(
-        &state,
-        &headers,
-        peer_addr,
-        &session_id,
-        &q.role,
-        &q.token,
-    )
-    .await
+    let hub = match get_or_attach_http_tunnel(&state, request.headers(), peer_addr, &session_id, &q)
+        .await
     {
         Ok(h) => h,
         Err(resp) => return *resp,
     };
+    let Ok(_permit) = hub.uploads.try_acquire() else {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "too many concurrent uploads");
+    };
+    let body = match tokio::time::timeout(UPLOAD_READ_TIMEOUT, Bytes::from_request(request, &state))
+        .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => return json_err(StatusCode::REQUEST_TIMEOUT, "upload read timeout"),
+    };
+    if hub.is_closed() {
+        return json_err(StatusCode::GONE, "relay session closed");
+    }
     hub.touch_client_activity();
-    hub.ack_downlink(q.ack);
-
     if body.is_empty() {
+        hub.ack_downlink(q.ack);
         return StatusCode::NO_CONTENT.into_response();
     }
     let messages = match decode_uplink_frames(&body) {
         Ok(m) => m,
+        Err(e @ UPLINK_FRAME_LIMIT_ERROR) => return json_err(StatusCode::PAYLOAD_TOO_LARGE, e),
         Err(e) if e.starts_with("e2ee_full_required_on_relay") => {
             hub.mark_peer_closed();
             return json_err(StatusCode::FORBIDDEN, e);
@@ -914,16 +993,32 @@ async fn api_http_relay_uplink(
         };
         return json_err(code, e);
     }
+    hub.ack_downlink(q.ack);
     StatusCode::NO_CONTENT.into_response()
 }
 
 async fn api_http_relay_close(
     State(state): State<Arc<RelayState>>,
     headers: HeaderMap,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(session_id): AxumPath<String>,
     Query(q): Query<HttpRelayQuery>,
 ) -> Response {
     let clean_sid = session_id.trim();
+    if !is_valid_session_id(clean_sid) || !matches!(q.role.trim(), "controller" | "host") {
+        return json_err(StatusCode::BAD_REQUEST, "invalid session_id or role");
+    }
+    let (ip, _) = extract_peer_ip(state.trust_proxy, &headers, connect.map(|c| c.0.0));
+    if state.config.contributed.is_none() {
+        if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &ip).await {
+            return resp;
+        }
+    } else if state.is_ip_rate_limited(&ip).await {
+        return json_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed key attempts",
+        );
+    }
     let provided = extract_request_token(&headers, &q.token);
     let map_key = tunnel_map_key(clean_sid, q.role.trim());
     let h_sidx = hash_shard(&map_key, SESSION_SHARDS);
@@ -931,6 +1026,8 @@ async fn api_http_relay_close(
         let mut tunnels = state.http_tunnel_shards[h_sidx].lock().await;
         if let Some(existing) = tunnels.get(&map_key) {
             if !existing.verify_token(provided) {
+                drop(tunnels);
+                state.record_ip_auth_failure(&ip).await;
                 return json_err(
                     StatusCode::UNAUTHORIZED,
                     "invalid relay session or role token",
@@ -975,10 +1072,267 @@ pub(crate) fn http_relay_routes() -> Router<Arc<RelayState>> {
         .route("/v1/relay-http/{session_id}/poll", get(api_http_relay_poll))
         .route(
             "/v1/relay-http/{session_id}/up",
-            post(api_http_relay_uplink).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+            post(api_http_relay_uplink).layer(DefaultBodyLimit::max(MAX_UPLINK_BATCH_BYTES)),
         )
         .route(
             "/v1/relay-http/{session_id}/close",
             post(api_http_relay_close).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_downlink_respects_native_wire_limit_and_never_truncates() {
+        let hub = HttpRelayTunnelHub::new("test-session-token");
+        let frame = Bytes::from(vec![0x7f; MAX_DOWNLINK_FRAME_BYTES]);
+        hub.enqueue_downlink(KIND_BINARY, frame).unwrap();
+        assert!(!hub.valid_ack(2));
+        assert!(hub.valid_ack(1));
+        hub.mark_peer_closed();
+        let (chunk, done) = hub.claim_poll_downlink_chunk(0, MAX_POLL_RESPONSE_BYTES);
+        assert!(!done);
+        assert_eq!(
+            chunk.unwrap().len(),
+            MAX_DOWNLINK_FRAME_BYTES + FRAME_HEADER_LEN
+        );
+        let (chunk, done) = hub.claim_poll_downlink_chunk(1, MAX_POLL_RESPONSE_BYTES);
+        assert!(done);
+        assert_eq!(chunk.unwrap(), encode_control_frame(KIND_EOF));
+
+        let other = HttpRelayTunnelHub::new("test-session-token");
+        let oversized = Bytes::from(vec![0x7f; MAX_DOWNLINK_FRAME_BYTES + 1]);
+        assert!(other.enqueue_downlink(KIND_BINARY, oversized).is_err());
+        assert!(other.is_closed());
+        assert!(other.down_state.lock().unwrap().frames.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_ack_never_attaches_and_close_requires_authentication() {
+        let key = "temporary-test-key";
+        let state = RelayState::new(crate::RelayConfig {
+            access_key: Some(key.into()),
+            ..Default::default()
+        });
+        let mut q: HttpRelayQuery = serde_json::from_str(r#"{"role":"host","ack":1}"#).unwrap();
+        q.token = key.to_owned();
+        let headers = HeaderMap::new();
+        let error = get_or_attach_http_tunnel(&state, &headers, None, "sample", &q)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(!state.has_registered_primary_session("sample"));
+        q.token.clear();
+        let resp = api_http_relay_close(
+            State(state),
+            headers,
+            None,
+            AxumPath("sample".into()),
+            Query(q),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    fn binary(payload: &'static [u8]) -> Message {
+        Message::Binary(Bytes::from_static(payload))
+    }
+
+    #[tokio::test]
+    async fn uplink_auth_and_admission_happen_before_reading_the_body() {
+        let key = "only-a-test-secret";
+        let state = RelayState::new(crate::RelayConfig {
+            access_key: Some(key.into()),
+            ..Default::default()
+        });
+        let hub = Arc::new(HttpRelayTunnelHub::new(key));
+        let map_key = tunnel_map_key("upload", "host");
+        state.http_tunnel_shards[hash_shard(&map_key, SESSION_SHARDS)]
+            .lock()
+            .await
+            .insert(map_key, hub.clone());
+        let permits = hub
+            .uploads
+            .try_acquire_many(MAX_ACTIVE_UPLOADS as u32)
+            .unwrap();
+        for (token, expected) in [
+            ("wrong", StatusCode::UNAUTHORIZED),
+            (key, StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let mut q: HttpRelayQuery = serde_json::from_str(r#"{"role":"host"}"#).unwrap();
+            q.token = token.to_owned();
+            let body =
+                Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+            let response = tokio::time::timeout(
+                Duration::from_secs(1),
+                api_http_relay_uplink(
+                    State(state.clone()),
+                    None,
+                    AxumPath("upload".into()),
+                    Query(q),
+                    Request::new(body),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        drop(permits);
+        assert_eq!(hub.uploads.available_permits(), MAX_ACTIVE_UPLOADS);
+    }
+
+    #[test]
+    fn decode_counts_control_and_empty_frames_before_allocating_more() {
+        for kind in [KIND_KEEPALIVE, KIND_BINARY, KIND_EOF, 0x80] {
+            let mut wire = encode_control_frame(kind).repeat(MAX_UPLINK_BATCH_FRAMES);
+            assert!(decode_uplink_frames(&wire).is_ok());
+            append_wire_frame(&mut wire, kind, 0, &[]);
+            assert_eq!(decode_uplink_frames(&wire), Err(UPLINK_FRAME_LIMIT_ERROR));
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_downlink_overflow_wakes_uplink_and_preserves_eof() {
+        let hub = HttpRelayTunnelHub::new("token");
+        let recv = hub.recv_from_client();
+        tokio::pin!(recv);
+        assert!(futures_util::poll!(&mut recv).is_pending());
+        for _ in 0..MAX_UNACKED_DOWNLINK_FRAMES {
+            hub.enqueue_downlink(KIND_BINARY, Bytes::new()).unwrap();
+        }
+        assert!(hub.enqueue_downlink(KIND_BINARY, Bytes::new()).is_err());
+        assert_eq!(
+            futures_util::poll!(&mut recv),
+            Poll::Ready(Some(Message::Close(None)))
+        );
+        let (chunk, finished) = hub.claim_poll_downlink_chunk(0, MAX_POLL_RESPONSE_BYTES);
+        assert!(finished);
+        let chunk = chunk.unwrap();
+        assert_eq!(
+            chunk.len(),
+            FRAME_HEADER_LEN * (MAX_UNACKED_DOWNLINK_FRAMES + 1)
+        );
+        assert!(chunk.ends_with(&encode_control_frame(KIND_EOF)));
+    }
+
+    #[test]
+    fn streamed_empty_frames_trim_only_flushed_replay_tail() {
+        let hub = HttpRelayTunnelHub::new("token");
+        for _ in 0..MAX_UNACKED_DOWNLINK_FRAMES {
+            hub.enqueue_downlink(KIND_BINARY, Bytes::new()).unwrap();
+        }
+        hub.mark_stream_flushed(1);
+        hub.enqueue_downlink(KIND_BINARY, Bytes::new()).unwrap();
+        let (chunk, done) = hub.claim_poll_downlink_chunk(0, MAX_POLL_RESPONSE_BYTES);
+        assert!(!done);
+        let chunk = chunk.unwrap();
+        assert_eq!(chunk.len(), FRAME_HEADER_LEN * MAX_UNACKED_DOWNLINK_FRAMES);
+        assert_eq!(&chunk[1..9], &2u64.to_le_bytes());
+    }
+
+    #[test]
+    fn uplink_full_retries_atomically_without_reordering() {
+        let hub = HttpRelayTunnelHub::new("token");
+        hub.ingest_uplink_batch(2, vec![binary(b"two")]).unwrap();
+        for _ in 0..MAX_INBOUND_FRAMES - 2 {
+            hub.ingest_uplink_batch(0, vec![binary(b"")]).unwrap();
+        }
+        assert!(
+            hub.ingest_uplink_batch(1, vec![binary(b"a"), binary(b"b")])
+                .is_err()
+        );
+        hub.ingest_uplink_batch(2, vec![binary(b"duplicate")])
+            .unwrap();
+        assert_eq!(hub.try_recv_from_client(), Some(binary(b"")));
+        hub.ingest_uplink_batch(1, vec![binary(b"a"), binary(b"b")])
+            .unwrap();
+        hub.ingest_uplink_batch(1, vec![binary(b"duplicate")])
+            .unwrap();
+        assert!(hub.ingest_uplink_batch(0, vec![binary(b"")]).is_err());
+        for _ in 0..MAX_INBOUND_FRAMES - 3 {
+            assert_eq!(hub.try_recv_from_client(), Some(binary(b"")));
+        }
+        for data in [b"a".as_slice(), b"b", b"two"] {
+            assert_eq!(hub.try_recv_from_client(), Some(binary(data)));
+        }
+        assert_eq!(hub.try_recv_from_client(), None);
+    }
+
+    #[test]
+    fn full_reorder_budget_preserves_room_for_missing_batch() {
+        let hub = HttpRelayTunnelHub::new("token");
+        let frame = Message::Binary(Bytes::from(vec![7; MAX_UPLINK_BATCH_BYTES]));
+        hub.ingest_uplink_batch(3, vec![frame.clone()]).unwrap();
+        hub.ingest_uplink_batch(2, vec![frame.clone()]).unwrap();
+        assert!(hub.ingest_uplink_batch(4, vec![binary(b"x")]).is_err());
+        hub.ingest_uplink_batch(1, vec![frame.clone()]).unwrap();
+        assert!(hub.ingest_uplink_batch(4, vec![binary(b"x")]).is_err());
+        assert!(hub.ingest_uplink_batch(0, vec![binary(b"x")]).is_err());
+        assert_eq!(hub.try_recv_from_client(), Some(frame.clone()));
+        hub.ingest_uplink_batch(4, vec![binary(b"x")]).unwrap();
+        assert_eq!(hub.try_recv_from_client(), Some(frame.clone()));
+        assert_eq!(hub.try_recv_from_client(), Some(frame));
+        assert_eq!(hub.try_recv_from_client(), Some(binary(b"x")));
+        assert_eq!(hub.try_recv_from_client(), None);
+    }
+
+    #[test]
+    fn empty_reordered_frames_and_eof_respect_frame_budget() {
+        let hub = HttpRelayTunnelHub::new("token");
+        for seq in [3, 2] {
+            hub.ingest_uplink_batch(seq, vec![binary(b""); MAX_UPLINK_BATCH_FRAMES])
+                .unwrap();
+        }
+        assert!(
+            hub.ingest_uplink_batch(4, vec![Message::Close(None)])
+                .is_err()
+        );
+        hub.ingest_uplink_batch(1, vec![]).unwrap();
+        hub.ingest_uplink_batch(4, vec![Message::Close(None)])
+            .unwrap();
+        for _ in 0..MAX_REORDER_PENDING_FRAMES {
+            assert_eq!(hub.try_recv_from_client(), Some(binary(b"")));
+        }
+        assert_eq!(hub.try_recv_from_client(), Some(Message::Close(None)));
+    }
+
+    #[tokio::test]
+    async fn uplink_close_wakes_receiver_once_and_drains_ready_messages() {
+        let hub = HttpRelayTunnelHub::new("token");
+        let recv = hub.recv_from_client();
+        tokio::pin!(recv);
+        assert!(futures_util::poll!(&mut recv).is_pending());
+        hub.close_from_client();
+        hub.mark_peer_closed();
+        assert_eq!(
+            futures_util::poll!(&mut recv),
+            Poll::Ready(Some(Message::Close(None)))
+        );
+        assert_eq!(hub.try_recv_from_client(), None);
+
+        let hub = HttpRelayTunnelHub::new("token");
+        hub.ingest_uplink_batch(1, vec![binary(b"x")]).unwrap();
+        hub.mark_peer_closed();
+        assert_eq!(hub.try_recv_from_client(), Some(binary(b"x")));
+        assert_eq!(hub.try_recv_from_client(), Some(Message::Close(None)));
+        assert!(hub.ingest_uplink_batch(0, vec![binary(b"y")]).is_err());
+    }
+
+    #[test]
+    fn stale_idle_cleanup_keeps_reconnected_tunnel() {
+        let key = tunnel_map_key("session", "host");
+        let old = Arc::new(HttpRelayTunnelHub::new("token"));
+        let new = Arc::new(HttpRelayTunnelHub::new("token"));
+        let mut tunnels = HashMap::from([(key.clone(), Arc::clone(&new))]);
+        old.close_from_client();
+        remove_http_tunnel_if_current(&mut tunnels, &key, &old);
+        assert!(Arc::ptr_eq(&tunnels[&key], &new));
+        assert!(!new.is_closed());
+        new.close_from_client();
+        remove_http_tunnel_if_current(&mut tunnels, &key, &new);
+        assert!(tunnels.is_empty());
+    }
 }

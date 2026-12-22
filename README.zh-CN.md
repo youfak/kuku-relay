@@ -37,12 +37,18 @@
 ## 核心特性
 
 - **内存安全与透明可审计（`#![forbid(unsafe_code)]`）**：100% 安全 Rust 编写，零外部命令执行，内置请求体与帧大小边界保护，支持非 root `systemd` 与无特权 Docker 容器运行。
-- **强制密钥鉴权 + 端到端加密（E2EE）**：所有接口强制要求共享访问密钥（`>= 8` 位，基于定长恒定时间 SHA-256 比对并内置单 IP 防爆破限流）；业务流量由两端客户端通过 `X25519 + ChaCha20-Poly1305` 端到端加密传输，中继节点不解密画面与输入数据。
+- **私有中继鉴权 + 端到端加密（E2EE）**：自建中继数据、设备登记与信令需要共享密钥，健康检查、能力查询及 ping 等探针可匿名访问。客户端负责业务加密，中继检查帧头，不解密画面和输入。
 - **免登录原生 P2P 直连打洞 + 同端口内置 STUN**：在既有 UDP 端口内置标准 RFC 5389 STUN 地址反射服务，并提供免账号实时打洞协调信令（`/v1/self-hosted/signal` 与 `/v1/self-hosted/punch`），使不登录任何云端账号的自建节点连接也能与官方节点一样优先打通局域网 / IPv6 / 跨网 UDP P2P 直连（防火墙/安全组请同时放行 **`<端口>/tcp` 与 `<端口>/udp`**），仅在严格对称型 CGNAT 无法直连时无感回退至自建中继保底转发。
 - **控制与媒体物理双通道转发**：原生支持控制信令通道（`/v1/relay/{id}`）与视频流独立通道（`/v1/relay/{id}__media`）并发配对，配备 `8 MiB` 套接字缓冲、`TCP_NODELAY`、Linux BBR 调优与 `KRP-UDP` 数据报快速通道。
 - **无任何使用限制（自建模式）& 支持社区贡献节点池接入（`--enroll-token`）**：纯私有自建模式默认不限带宽、不限并发会话数、零云端通信且**默认严格关闭自动更新（`auto_update_enabled = false`）**；社区贡献模式通过 `--enroll-token` 一键接入 `control-remote.kukuvm.com` 共享加速池（单次 HMAC 会话票据 + JTI 防重放），默认开启**零服务端信任的双重 Ed25519 签名自动更新**（同时强制校验云端控制面签名与离线冷密钥 `OFFICIAL_OFFLINE_RELEASE_PUBKEY_HEX` 签名、逐跳 DNS 防 SSRF 绑定、零断流会话排空与 2 次启动失败自动回滚 `.prev`），节点主随时可通过 `--no-auto-update` / `RELAY_AUTO_UPDATE=false` 本地硬锁定关闭或在控制台一键切换。
 - **原生适配 NAT 与反向代理**：支持通过 `--port` 与 `--public-port` 分别指定内网监听端口与公网映射端口，并提供显式 `--trust-proxy` 反代头信任开关。
-- **一键导入码直连（`kuku-relay://v1/...`）**：私有自建节点在创建与启动完成时（含二进制直跑、`install.sh --systemd` 与 `docker-start.sh`）会自动输出单行无前缀的 `kuku-relay://v1/...` **Import Code（导入码）**，可直接复制粘贴至 **KuKu 远程** 一键完成节点配置（客户端设置内亦支持密码加密的 `kuku-relay://enc1/...` 配置导出与导入）。
+- **节点导入码**：本分支默认只在交互终端显示密钥与 `kuku-relay://v1/...` 导入码。导入码等同于密钥，不要放进日志、工单或截图。
+
+### 稳定性与安全设置（本分支 Rust 版）
+
+- 首次以后台服务或重定向方式启动时，请通过受保护的环境文件配置 `KUKU_RELAY_KEY`。不要把密钥写在命令行。原来使用示例值的节点需要换成独立随机密钥并重新导入。使用下方上游安装包时请核实所用版本，当前分支的策略只适用于对应构建。
+- `/healthz` 的 `ok` 表示当前是否接收新会话，不保证 UDP 从公网可达。UDP 端口占用时保留 TCP 中继，`udp_fast_enabled`、`supports_udp_fast` 和 `supports_stun_udp` 均为 `false`。反代应覆盖客户端传入的转发头；仅可信代理接入时再启用 `--trust-proxy`。
+- 每条 HTTP 隧道允许 8 个并发上传和 16 个并发轮询。单次上行最大 8 MiB / 4096 帧，读取超时 30 秒。上行就绪及乱序队列合计上限 24 MiB / 12288 帧，下行未确认队列上限 20 MiB / 4096 帧，单条 HTTP 下行载荷不超过 8 MiB。队列超限不会推进被拒批次的序号。这些是单隧道限制，不是进程总内存上限。公网部署请按容量配置 `--max-sessions`。
 
 ---
 
@@ -102,8 +108,8 @@ curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/dock
 # 下载或使用仓库根目录的 docker-compose.yml
 curl -fsSL -O https://raw.githubusercontent.com/kukuvm/kuku-relay/main/docker-compose.yml
 
-# 启动（私有自建模式，请先替换或通过环境变量传入自己的密钥）
-KUKU_RELAY_KEY="kuku_your_secret_key_here" docker compose up -d
+# 私有自建模式：先在受保护的 .env 文件配置 KUKU_RELAY_KEY
+docker compose up -d
 
 # 升级镜像并重建容器 / 彻底卸载容器与数据卷
 docker compose pull && docker compose up -d
@@ -199,6 +205,8 @@ sudo userdel kuku-relay 2>/dev/null || true
 | `--tls-cert` / `RELAY_TLS_CERT` | 可选 TLS 证书 PEM 文件路径（需与 `--tls-key` 成对使用，支持 30 秒热更新） | 未设置 |
 | `--tls-key` / `RELAY_TLS_KEY` | 可选 TLS 私钥 PEM 文件路径（需与 `--tls-cert` 成对使用） | 未设置 |
 | `--trust-proxy` / `RELAY_TRUST_PROXY` | 是否信任本机/内网反代传入的 `X-Forwarded-For` | `false` |
+| `--show-secrets` | 显式允许非交互启动输出密钥和导入码；不要用于日志采集环境 | 关闭 |
+| `--tune-system` | Linux 下尝试调整主机级网络参数（含 BBR），影响其他程序 | 关闭 |
 | `--keygen` | 生成一对 Ed25519 密钥 JSON 并退出 | — |
 | `--version`, `-V` | 打印版本号并退出 | — |
 

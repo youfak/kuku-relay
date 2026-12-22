@@ -428,6 +428,10 @@ validate_access_key() {
   local val="$1"
   local re='^[A-Za-z0-9._:@+=/-]+$'
   reject_newlines "$val" "Access Key"
+  if [[ "$val" == "kuku_replace_with_your_key" || "$val" == "kuku_your_secret_key_here" ]]; then
+    echo "ERROR: Choose a private access key instead of the example value." >&2
+    exit 1
+  fi
   if (( ${#val} < 8 || ${#val} > 256 )) || [[ ! "$val" =~ $re ]]; then
     echo "ERROR: Invalid Access Key (must be 8..256 chars matching [A-Za-z0-9._:@+=/-]; quotes, spaces, \$, and backticks are forbidden)." >&2
     exit 1
@@ -802,7 +806,12 @@ if [[ "$TARGET_MODE" == "contributed" ]]; then
   fi
   validate_cloud_url "$CLOUD_URL"
 else
-  ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-${SAVED_KEY:-$(generate_key)}}}}"
+  ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-${SAVED_KEY:-}}}}"
+  if [[ -z "$ACCESS_KEY" && ! -t 1 && -z "$SAVE_ENV_PATH" && "$SYSTEMD_MODE" -eq 0 ]]; then
+    echo "ERROR: Set KUKU_RELAY_KEY or use --save-env for non-interactive installation." >&2
+    exit 1
+  fi
+  ACCESS_KEY="${ACCESS_KEY:-$(generate_key)}"
   validate_access_key "$ACCESS_KEY"
 fi
 
@@ -982,18 +991,17 @@ EOF
   systemctl restart kuku-relay.service
   HEALTH_OK=0
   for _ in $(seq 1 30); do
-    if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+    if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
       HEALTH_OK=1
       break
     fi
     sleep 0.2
   done
-  journalctl -u kuku-relay.service -n 28 --no-pager || true
   if [[ "$HEALTH_OK" -ne 1 ]] || ! systemctl is-active --quiet kuku-relay.service; then
     echo "ERROR: kuku-relay.service failed to pass health check on 127.0.0.1:${PORT}/healthz." >&2
     exit 1
   fi
-  if [[ "$TARGET_MODE" == "self-hosted" ]]; then
+  if [[ "$TARGET_MODE" == "self-hosted" && -t 1 ]]; then
     WS_SCHEME="ws"
     if [[ -n "${TLS_CERT_DIR:-}" ]] || [[ -n "${TLS_CERT_FILE:-}${RELAY_TLS_CERT_PEM:-}" && -n "${TLS_KEY_FILE:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
       WS_SCHEME="wss"
@@ -1041,13 +1049,12 @@ if [[ "$TARGET_MODE" == "contributed" ]]; then
   CMD_ARGS+=(--cloud-url "$CLOUD_URL" --state-file "$STATE_FILE_LOCAL")
   if [[ -n "$ENROLL_TOKEN" ]]; then
     export KUKU_ENROLL_TOKEN="$ENROLL_TOKEN"
-    CMD_ARGS+=(--enroll-token "$ENROLL_TOKEN")
   fi
 else
   export RELAY_MODE="self-hosted"
   export KUKU_RELAY_KEY="$ACCESS_KEY"
   unset KUKU_ENROLL_TOKEN KUKU_ENROLLMENT_TOKEN RELAY_STATE_FILE || true
-  CMD_ARGS+=(--self-hosted --key "$ACCESS_KEY")
+  CMD_ARGS+=(--self-hosted)
 fi
 
 if [[ "$DAEMON_MODE" -eq 1 ]]; then
@@ -1061,14 +1068,20 @@ if [[ "$DAEMON_MODE" -eq 1 ]]; then
   nohup "$BIN_PATH" "${CMD_ARGS[@]}" > "$LOG_FILE" 2>&1 &
   NEW_PID=$!
   echo "$NEW_PID" > "$PID_FILE"
+  HEALTH_OK=0
   for _ in $(seq 1 30); do
-    if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+    if ! kill -0 "$NEW_PID" 2>/dev/null; then break; fi
+    if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+      HEALTH_OK=1
       break
     fi
     sleep 0.2
   done
-  cat "$LOG_FILE"
-  if [[ "$TARGET_MODE" == "self-hosted" ]] && ! grep -Fq "Import Code" "$LOG_FILE" 2>/dev/null; then
+  if [[ "$HEALTH_OK" -ne 1 ]] || ! kill -0 "$NEW_PID" 2>/dev/null; then
+    echo "ERROR: Relay failed to start or pass health check. Inspect $LOG_FILE locally." >&2
+    exit 1
+  fi
+  if [[ "$TARGET_MODE" == "self-hosted" && -t 1 ]]; then
     WS_SCHEME="ws"
     if [[ -n "${TLS_CERT_DIR:-}" ]] || [[ -n "${TLS_CERT_FILE:-}${RELAY_TLS_CERT_PEM:-}" && -n "${TLS_KEY_FILE:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
       WS_SCHEME="wss"
