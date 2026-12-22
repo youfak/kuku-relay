@@ -7,15 +7,24 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "Build downloadable packages, or explicitly retag an existing image"
+        type: choice
+        options: [build, retag-latest]
+        default: build
+        required: true
       target_tag:
-        description: "Target release tag (e.g. v0.1.9.008); defaults to latest GitHub Release"
+        description: "Only for retag-latest: target release tag (defaults to latest release)"
         required: false
         default: ""
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'build'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -23,15 +32,49 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: bash -n scripts/*.sh
+      - run: for script in scripts/*.sh; do bash -n "$script"; done
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
 
+  cloudflare:
+    name: Cloudflare Worker tests and package
+    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: cloudflare/package-lock.json
+      - name: Test and bundle locally (no Cloudflare credentials)
+        working-directory: cloudflare
+        run: |
+          npm ci --no-audit --no-fund
+          timeout 60s npm test
+          npm run check -- --outdir ../worker-dist
+      - name: Package tracked deployment sources and compiled bundle
+        run: |
+          mkdir -p packages
+          git archive --format=tar.gz -o packages/kuku-relay-cloudflare.tar.gz HEAD cloudflare LICENSE
+          tar -czf packages/worker-dist.tar.gz -C worker-dist .
+          cd packages
+          sha256sum *.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: relay-cloudflare
+          path: packages/
+          if-no-files-found: error
+          retention-days: 14
+
   release-binaries:
     needs: test
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'build')
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -105,10 +148,25 @@ jobs:
               fi
             fi
           )
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: relay-bin-${{ matrix.asset }}
           path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-binaries:
+    needs: release-binaries
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: relay-bin-*
+          path: dist
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.KUKU_RELEASE_PAT || secrets.GITHUB_TOKEN }}
@@ -117,15 +175,15 @@ jobs:
           files: dist/*
 
   release-docker:
-    needs: release-binaries
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish-binaries
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: relay-bin-kuku-relay-linux-*
           path: prebuilt
@@ -329,7 +387,7 @@ jobs:
           fi
 
   retag-latest:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'retag-latest'
     runs-on: ubuntu-24.04
     permissions:
       contents: read

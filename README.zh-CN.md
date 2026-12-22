@@ -12,7 +12,9 @@
 
 配套 [youfak/kuku-remote 客户端](https://github.com/youfak/kuku-remote) 的适配版在自动模式下支持同节点 HTTPS 长轮询回退，并按本地策略选择公共 STUN。请使用包含适配代码的版本；下方官方发布包和容器对应上游 Rust 服务。
 
-所有预编译安装包与容器镜像均由本公开仓库通过 [GitHub Actions](./.github/workflows/ci-release.yml) 从源码透明构建并发布至 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest)，随包附带 `.sha256` 校验文件，全流程公开可审计。
+**本仓库自动打包**：推送到 `main`，或在 [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) 手动运行 `build`。在运行页 **Artifacts** 下载 `relay-bin-*`（Linux x64/ARM64、macOS Intel/Apple Silicon、Windows x64）或 `relay-cloudflare`（部署源码、Worker 编译产物），附 SHA-256 校验值，保留 14 天。普通构建不发布 Release、镜像，也不部署 Worker。`retag-latest` 是单独的镜像维护操作。
+
+下文 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) 和容器镜像为上游正式发布。
 
 <p align="center">
   <img src="./assets/demo-relay-quickstart.gif" alt="KuKu Relay 启动与健康检查实机动态演示" width="820" />

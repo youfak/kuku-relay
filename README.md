@@ -12,7 +12,9 @@ Open-source, high-concurrency dual-channel relay and peer discovery server for *
 
 Use a matching build of [youfak/kuku-remote](https://github.com/youfak/kuku-remote) for same-node HTTPS long-poll fallback in Auto mode and policy-filtered public STUN hints. The official packages and images below refer to the upstream Rust service.
 
-All release binaries and container images in [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) are built directly from this public repository via [GitHub Actions](./.github/workflows/ci-release.yml) with published `.sha256` checksums.
+**Fork builds:** Push to `main` or run [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) in `build` mode. Download `relay-bin-*` (Linux x64/ARM64, macOS Intel/Apple Silicon, Windows x64) or `relay-cloudflare` (deployment sources and bundled Worker) with SHA-256 checksums under **Artifacts** for 14 days. Normal builds do not publish releases or images or deploy Workers. The separate `retag-latest` mode is for image maintenance.
+
+The [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) and container images below are upstream releases.
 
 <p align="center">
   <img src="./assets/demo-relay-quickstart.gif" alt="KuKu Relay Quick Start & Health Check Demo" width="820" />
