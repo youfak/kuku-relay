@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { relayKeyBytes } from './src/protocol.js';
 
 const keyFile = '.relay-secret.json';
 const secret = 'KUKU_RELAY_KEY';
@@ -28,8 +29,7 @@ function validLocalKey(read) {
   try {
     const data = JSON.parse(read());
     const key = data[secret];
-    return Object.keys(data).length === 1 && typeof key === 'string' &&
-      key === key.trim() && Buffer.byteLength(key) >= 8 && Buffer.byteLength(key) <= 256;
+    return Object.keys(data).length === 1 && relayKeyBytes(key) && key === key.trim();
   } catch {
     return false;
   }

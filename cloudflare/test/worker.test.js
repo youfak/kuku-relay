@@ -2,6 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { start, headers } from './fixture.js';
 
+test('历史 Compose 占位值不应作为有效凭证', async t => {
+  const value = 'kuku_replace_with_your_key';
+  const mf = await start(t, value);
+  const r = await mf.dispatchFetch('https://relay.test/v1/peers', {
+    headers: { 'x-kuku-relay-key': value },
+  });
+  assert.equal(r.status, 503);
+});
+
 test('missing secret fails closed, including readiness', async t => {
   const mf = await start(t, '');
   const page = await (await mf.dispatchFetch('https://relay.test/')).text();

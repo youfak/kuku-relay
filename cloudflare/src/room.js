@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { capabilities, failure, validFrame } from './protocol.js';
-import { HttpTunnel, readBatch } from './tunnel.js';
-import { EOF, HEADER_LEN } from './wire.js';
+import { HttpBudget, HttpTunnel, readBatch } from './tunnel.js';
+import { EOF } from './wire.js';
 
 const MAX_SOCKETS = 128;
 const MAX_WAITERS = 32;
@@ -9,7 +9,6 @@ const MAX_LANES = 32;
 const MAX_MESSAGE = 16 * 1024 * 1024;
 const MAX_EARLY_BYTES = 64 * 1024;
 const MAX_EARLY_FRAMES = 16;
-const MAX_ROOM_HTTP_BYTES = 32 * 1024 * 1024;
 const openSocket = s => s.http ? !s.http.closed : s.ws.readyState === WebSocket.OPEN;
 const empty = () => new Response(null, { status: 204 });
 
@@ -19,6 +18,9 @@ export class RelayRoom extends DurableObject {
     super(ctx, env);
     this.sockets = new Map();
     this.http = new Map();
+    this.httpBudget = new HttpBudget();
+    this.opening = new Map();
+    this.httpDeadline = Infinity;
     this.reading = 0;
     this.seq = 0;
     for (const ws of ctx.getWebSockets()) {
@@ -67,6 +69,12 @@ export class RelayRoom extends DurableObject {
     const queue = open.filter(s => s.meta.lane === lane && !s.meta.peer);
     const partner = queue.filter(s => s.meta.role !== role).sort((a, b) => a.meta.seq - b.meta.seq)[0];
     if (!partner && queue.length >= MAX_WAITERS) return failure(429, 'waiting queue full');
+    // HTTP 回放也要占用房间预算。配对前完成，超额时保留原等待端及其提前帧。
+    const early = partner?.meta.early !== undefined
+      ? partner.http?.early ?? this.ctx.storage.kv.get(partner.meta.id) ?? [] : [];
+    if (socket.http) {
+      for (const frame of early) socket.http.send(frame);
+    }
     const meta = {
       id: crypto.randomUUID(), seq: ++this.seq, role, lane, peer: partner?.meta.id || null,
       deadline: partner ? 0 : Date.now() + (role === 'host' ? 90_000 : 7_500),
@@ -82,30 +90,50 @@ export class RelayRoom extends DurableObject {
       partner.meta.deadline = 0;
       partner.ws?.serializeAttachment(partner.meta);
       if (partner.meta.early !== undefined) {
-        const key = partner.meta.id;
-        for (const frame of this.ctx.storage.kv.get(key) || []) (socket.http || socket.ws).send(frame);
-        this.ctx.storage.kv.delete(key);
+        if (socket.ws) {
+          for (const frame of early) socket.ws.send(frame);
+        }
+        if (partner.http) partner.http.clearEarly();
+        else this.ctx.storage.kv.delete(partner.meta.id);
       }
     }
     return socket;
   }
 
-  httpBytes() {
-    let total = 0;
-    for (const socket of this.http.values()) total += socket.http.bytes;
-    return total;
+  removeHttp(key, http) {
+    if (this.http.get(key)?.http !== http) return;
+    this.opening.delete(key);
+    this.http.delete(key);
+    http.dispose();
+    if (!this.http.size) {
+      clearTimeout(this.httpTimer);
+      this.httpDeadline = Infinity;
+    }
   }
 
-  // 有 HTTP 端点时保留重排队列和重放窗口；最后一个端点离开后允许纯 WS 房间再次休眠。
-  reapHttp() {
+  // HTTP 队列在内存中，需要常驻定时器。仅在截止时间提前时重设，续期在到点时惰性检查。
+  armHttp(deadline) {
+    if (this.httpDeadline <= deadline) return;
     clearTimeout(this.httpTimer);
+    this.httpDeadline = deadline;
+    this.httpTimer = setTimeout(() => this.reapHttp(), Math.max(0, deadline - Date.now()));
+  }
+
+  reapHttp() {
+    this.httpDeadline = Infinity;
     this.expire();
-    for (const [key, socket] of this.http) {
-      if (Date.now() - socket.http.lastSeen < (socket.http.closed ? 5000 : 40000)) continue;
-      if (!socket.http.closed) this.disconnect(socket.meta);
-      this.http.delete(key);
+    const now = Date.now();
+    let next = Infinity;
+    for (const [key, { http, meta }] of this.http) {
+      if (http.expiresAt <= now) {
+        if (!http.closed) this.disconnect(meta);
+        this.removeHttp(key, http);
+      } else {
+        next = Math.min(next, http.expiresAt);
+        if (!http.closed && !meta.peer) next = Math.min(next, meta.deadline);
+      }
     }
-    if (this.http.size) this.httpTimer = setTimeout(() => this.reapHttp(), 5000);
+    this.armHttp(next);
   }
 
   async tunnel(request, url, lane, role) {
@@ -115,11 +143,24 @@ export class RelayRoom extends DurableObject {
     const ack = BigInt(q.get('ack') || 0);
     const initial = this.http.get(key);
     if (op === '/close') {
+      this.opening.delete(key);
       if (initial && !initial.http.closed) this.disconnect(initial.meta);
-      this.http.delete(key);
+      if (initial) this.removeHttp(key, initial.http);
       return empty();
     }
     let reserved = 0;
+    let creating;
+    // 多个首批上传可并发；若读请求体期间先关闭再重连，旧批次不能注入新端点。
+    let opening;
+    if (!initial && op === '/up') {
+      opening = this.opening.get(key);
+      if (!opening) {
+        if (this.opening.size >= MAX_SOCKETS) return failure(429, 'too many pending tunnels');
+        opening = { readers: 0 };
+        this.opening.set(key, opening);
+      }
+      opening.readers++;
+    }
     try {
       // 并发 POST 共享 16 MiB 读入预算，不能仅对每个请求单独设上限。
       const batch = op === '/up' ? await readBatch(request.body, bytes => {
@@ -129,32 +170,33 @@ export class RelayRoom extends DurableObject {
         reserved += bytes;
         this.reading += bytes;
       }) : null;
-      this.expire();
+      if (request.signal?.aborted) return failure(499, 'request cancelled');
       let socket = this.http.get(key);
-      if (initial && initial !== socket) return failure(410, 'tunnel replaced');
+      if ((initial && initial !== socket) || (opening && opening !== this.opening.get(key))) {
+        return failure(410, 'tunnel replaced');
+      }
+      // 已配对的高频上传不扫描其他等待者；仅新配对或当前端点到期时检查。
+      if (!socket || (!socket.meta.peer && socket.meta.deadline <= Date.now())) this.expire();
       if (socket?.http.closed && op === '/up') return failure(410, 'tunnel closed');
       // 在配对前完成参数和批次校验，错误请求不能占用主房间或抢走等待端。
-      const http = socket?.http ?? new HttpTunnel(() => {
-        if (this.http.get(key)?.http === http) this.http.delete(key);
-      });
-      if (ack > http.seq) return failure(400, 'ack beyond last frame');
-      const frames = batch ? http.uplink.push(BigInt(q.get('seq') || 0), batch) : [];
       if (!socket) {
         if (this.http.size >= MAX_SOCKETS) return failure(429, 'too many tunnels');
+        creating = new HttpTunnel(http => this.removeHttp(key, http), this.httpBudget);
+      }
+      const http = socket?.http ?? creating;
+      if (ack > http.seq) return failure(400, 'ack beyond last frame');
+      const frames = batch ? http.uplink.push(BigInt(q.get('seq') || 0), batch) : [];
+      http.ack(ack);
+      if (!socket) {
         socket = this.attach({ http }, lane, role);
         if (socket instanceof Response) return socket;
         this.http.set(key, socket);
-        this.reapHttp();
-        if (!socket.meta.peer) await this.schedule();
+        creating = undefined;
+        this.armHttp(Math.min(http.expiresAt, socket.meta.deadline || Infinity));
       }
       const { meta } = socket;
-      http.ack(ack);
       if (op === '/up') {
         if (batch) {
-          if (this.httpBytes() > MAX_ROOM_HTTP_BYTES) {
-            this.disconnect(meta, 1009, 'room buffer full');
-            return failure(413, 'room buffer full');
-          }
           for (const frame of frames) {
             if (frame === EOF) {
               this.disconnect(meta);
@@ -165,7 +207,7 @@ export class RelayRoom extends DurableObject {
         }
         return empty();
       }
-      return op === '/down' ? http.down(ack) : http.poll(q, ack);
+      return op === '/down' ? http.down(ack, request.signal) : http.poll(q, ack, request.signal);
     } catch (err) {
       if (!err.status) throw err;
       if (err.status === 403 && initial && !initial.http.closed && initial === this.http.get(key)) {
@@ -173,6 +215,10 @@ export class RelayRoom extends DurableObject {
       }
       return failure(err.status, err.message);
     } finally {
+      if (opening && --opening.readers === 0 && opening === this.opening.get(key)) {
+        this.opening.delete(key);
+      }
+      creating?.dispose();
       this.reading -= reserved;
     }
   }
@@ -192,28 +238,35 @@ export class RelayRoom extends DurableObject {
     const { id } = meta;
     if (!meta.peer) {
       if (Date.now() >= meta.deadline) return this.expire();
-      // 等待阶段的握手可能超过附件容量，单独暂存并在配对或离开时删除。
-      const frames = this.ctx.storage.kv.get(id) || [];
+      // 仅可休眠的 WS 等待端需要持久化；HTTP 的提前帧与隧道同寿命。
+      const frames = socket.http?.early ?? this.ctx.storage.kv.get(id) ?? [];
       const bytes = (meta.early || 0) + data.byteLength;
       if (frames.length >= MAX_EARLY_FRAMES || bytes > MAX_EARLY_BYTES) {
         return this.disconnect(meta, 1009, 'early frame limit');
       }
-      frames.push(data);
-      this.ctx.storage.kv.put(id, frames);
+      if (socket.http) {
+        try {
+          socket.http.holdEarly(data);
+        } catch (err) {
+          this.disconnect(meta, 1009, 'room buffer full');
+          throw err;
+        }
+      } else {
+        frames.push(data);
+        this.ctx.storage.kv.put(id, frames);
+      }
       meta.early = bytes;
       socket.ws?.serializeAttachment(meta);
       return true;
     }
     const peer = this.sockets.get(meta.peer);
     if (!peer || !openSocket(peer)) return this.disconnect(meta);
-    if (peer.http && this.httpBytes() + data.byteLength + HEADER_LEN > MAX_ROOM_HTTP_BYTES) {
-      return this.disconnect(meta, 1009, 'room buffer full');
-    }
     try {
       (peer.http || peer.ws).send(data);
       return true;
-    } catch {
-      this.disconnect(meta, 1011, 'relay send failed');
+    } catch (err) {
+      if (err.status === 413) this.disconnect(meta, 1009, err.message);
+      else this.disconnect(meta, 1011, 'relay send failed');
     }
   }
 
@@ -221,9 +274,13 @@ export class RelayRoom extends DurableObject {
     const socket = this.sockets.get(id);
     if (!socket) return;
     this.sockets.delete(id);
-    if (!socket.meta.peer && socket.meta.early !== undefined) this.ctx.storage.kv.delete(id);
-    if (socket.http) socket.http.close();
-    else if (socket.ws.readyState === WebSocket.OPEN) socket.ws.close(code, reason);
+    if (socket.http) {
+      socket.http.close();
+      this.armHttp(socket.http.expiresAt);
+    } else {
+      if (!socket.meta.peer && socket.meta.early !== undefined) this.ctx.storage.kv.delete(id);
+      if (socket.ws.readyState === WebSocket.OPEN) socket.ws.close(code, reason);
+    }
   }
 
   disconnect(meta, code = 1000, reason = 'peer disconnected') {
@@ -259,8 +316,8 @@ export class RelayRoom extends DurableObject {
 
   async schedule() {
     let next = Infinity;
-    for (const { meta } of this.sockets.values()) {
-      if (!meta.peer) next = Math.min(next, meta.deadline);
+    for (const { meta, ws } of this.sockets.values()) {
+      if (ws && !meta.peer) next = Math.min(next, meta.deadline);
     }
     if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
   }

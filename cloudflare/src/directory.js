@@ -108,8 +108,25 @@ async function summarize(data) {
   };
 }
 
-function lookup(peers, target) {
-  if (peers.has(target)) return peers.get(target);
+function active(peer, now) {
+  return peer && now - peer.last_seen_ms < TTL ? peer : undefined;
+}
+
+// 同毫秒内信令优先；先合并同设备的资料再匹配别名，避免命中旧房间。
+function newest(previous, live) {
+  return live && (!previous || live.last_seen_ms >= previous.last_seen_ms) ? live : previous;
+}
+
+function listActiveHttp(kv, now) {
+  const peers = new Map();
+  for (const [id, record] of kv.list()) {
+    if (active(record, now)) peers.set(id, record);
+    else kv.delete(id);
+  }
+  return peers;
+}
+
+function lookupAlias(peers, target) {
   const code = normalize(target);
   let best;
   for (const peer of peers.values()) {
@@ -231,31 +248,32 @@ export class Directory extends DurableObject {
       return failure(400, 'invalid directory request');
     }
 
-    // HTTP 上报存入 SQLite KV；信令只读活跃连接的附件，心跳无需数据库写入。
+    // 续报和精确查询只读一个 KV 键。仅新增设备需清理过期记录、检查 HTTP 容量。
     const kv = this.ctx.storage.kv;
-    const peers = new Map(kv.list());
     const now = Date.now();
-    for (const [id, record] of peers) {
-      if (now - record.last_seen_ms >= TTL) {
-        kv.delete(id);
-        peers.delete(id);
-      }
+    const id = announce ? peer.device_id : target;
+    const record = kv.get(id);
+    if (announce && !record && listActiveHttp(kv, now).size >= CAPACITY) {
+      return failure(503, 'directory full');
     }
-    if (announce && peers.size >= CAPACITY && !peers.has(peer.device_id)) return failure(503, 'directory full');
+    let found = active(record, now);
+    if (!announce && record && !found) kv.delete(id);
+    // 休眠后仍以附件为准。精确命中后只需找到对应连接，其他设备无需参与别名匹配。
     const signals = new Map();
     for (const ws of this.ctx.getWebSockets()) {
       if (ws.readyState !== WebSocket.OPEN) continue;
       const state = snapshot(ws);
-      const live = state.peer;
-      if (!live) continue;
-      if (announce && live.device_id === peer.device_id) signals.set(live.device_id, { ws, state });
-      if (now - live.last_seen_ms >= TTL) continue;
-      if (!announce) signals.set(live.device_id, { ws, state });
-      const previous = peers.get(live.device_id);
-      if (!previous || live.last_seen_ms >= previous.last_seen_ms) peers.set(live.device_id, live);
+      const live = active(state.peer, now);
+      if (!announce && !live) continue;
+      if (state.peer?.device_id === id) {
+        signals.set(id, { ws, state });
+        found = newest(found, live);
+        break;
+      }
+      if (!announce && !found) signals.set(live.device_id, { ws, state });
     }
     if (announce) {
-      inheritRegistration(peer, peers.get(peer.device_id));
+      inheritRegistration(peer, found);
       if (encode(peer).length > SNAPSHOT_BUDGET) peer.targets = [];
       kv.put(peer.device_id, peer);
       // 同步最新资料，但 HTTP 上报不替代信令心跳，也不延长旧连接的有效期。
@@ -267,7 +285,13 @@ export class Directory extends DurableObject {
       }
       return Response.json({ ok: true, peer_code: peer.peer_code, observed_ip });
     }
-    const found = lookup(peers, target);
+    if (!found) {
+      const peers = listActiveHttp(kv, now);
+      for (const [deviceId, { state }] of signals) {
+        peers.set(deviceId, newest(peers.get(deviceId), state.peer));
+      }
+      found = lookupAlias(peers, target);
+    }
     const answer = { ok: true, punched: false, observed_ip, host_addrs: found?.wan_addrs ?? [], peer: found };
     const signal = signals.get(found?.device_id);
     if (signal && this.#pending.size < MAX_PENDING) {
@@ -295,6 +319,7 @@ export class Directory extends DurableObject {
   }
 
   async webSocketMessage(ws, message) {
+    if (ws.readyState !== WebSocket.OPEN) return;
     const send = (type, payload) => ws.send(JSON.stringify({ type, payload }));
     const fail = (code, message) => send('error', { code, message });
     if (typeof message !== 'string') return this.#close(ws, 1003, 'text only');
@@ -313,20 +338,15 @@ export class Directory extends DurableObject {
       const peer = await summarize(payload?.registration);
       if (!peer) return fail('invalid_registration', 'invalid registration');
       if (ws.readyState !== WebSocket.OPEN) return;
-      let previous = this.ctx.storage.kv.get(peer.device_id);
-      if (previous && Date.now() - previous.last_seen_ms >= TTL) previous = undefined;
+      const now = Date.now();
+      let previous = active(this.ctx.storage.kv.get(peer.device_id), now);
       // 同一设备只把 offer 交给最近注册的连接，旧连接的心跳不能覆盖新资料。
       for (const other of this.ctx.getWebSockets()) {
         if (other.readyState !== WebSocket.OPEN) continue;
         const old = snapshot(other);
         if (old.peer?.device_id !== peer.device_id) continue;
-        if (Date.now() - old.peer.last_seen_ms < TTL &&
-            (!previous || old.peer.last_seen_ms >= previous.last_seen_ms)) previous = old.peer;
-        if (other !== ws) {
-          this.#cancelPending(other);
-          delete old.peer;
-          save(other, old);
-        }
+        previous = newest(previous, active(old.peer, now));
+        if (other !== ws) this.#close(other, 1000, 'registration replaced');
       }
       inheritRegistration(peer, previous);
       if (state.peer?.device_id !== peer.device_id) this.#cancelPending(ws);
@@ -353,7 +373,7 @@ export class Directory extends DurableObject {
       const pending = this.#pending.get(text(payload?.session_id));
       if (!pending || pending.ws !== ws || pending.deviceId !== state.peer?.device_id) return;
       if (Date.now() >= pending.deadline) return pending.finish(null);
-      if (payload.host_addrs !== undefined && !Array.isArray(payload.host_addrs)) {
+      if (!list(payload.host_addrs)) {
         return fail('bad_envelope', 'invalid host_addrs');
       }
       pending.finish({ addrs: sanitizeAddresses(payload.host_addrs, 20), hints: natHints(payload) });

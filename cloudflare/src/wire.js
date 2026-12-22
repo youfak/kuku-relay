@@ -57,6 +57,10 @@ export function decodeBatch(bytes) {
 }
 
 export class Uplink {
+  constructor(budget) {
+    this.budget = budget;
+  }
+
   #expected = 1n;
   #pending = new Map();
   #bytes = 0;
@@ -64,6 +68,12 @@ export class Uplink {
 
   get bytes() {
     return this.#bytes;
+  }
+
+  clear() {
+    this.budget?.release(this.#bytes, this.#count);
+    this.#pending.clear();
+    this.#bytes = this.#count = 0;
   }
 
   push(seq, frames) {
@@ -79,6 +89,7 @@ export class Uplink {
       if (this.#bytes + bytes > MAX_BATCH_BYTES || this.#count + frames.length > MAX_FRAMES) {
         throw wireError(413, 'uplink reorder buffer limit exceeded');
       }
+      this.budget?.reserve(bytes, frames.length);
       this.#pending.set(seq, { frames, bytes });
       this.#bytes += bytes;
       this.#count += frames.length;
@@ -90,6 +101,7 @@ export class Uplink {
     while (this.#pending.has(this.#expected)) {
       const batch = this.#pending.get(this.#expected);
       this.#pending.delete(this.#expected);
+      this.budget?.release(batch.bytes, batch.frames.length);
       this.#bytes -= batch.bytes;
       this.#count -= batch.frames.length;
       ready.push(...batch.frames);

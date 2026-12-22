@@ -61,6 +61,25 @@ test('未登记设备也能定向识别等待中的主房间', async t => {
   ws.close();
 });
 
+test('HTTP 满额后允许续报，独立信令的精确 ID 优先于 HTTP 房间别名', async t => {
+  const mf = await start(t);
+  for (let i = 0; i < 64; i++) {
+    assert.equal((await post(mf, 'announce', { device_id: 'dev-' + i })).status, 200);
+  }
+  const ws = await signal(mf);
+  t.after(() => ws.close());
+  const registration = { device_id: 'live', room_id: 'office' };
+  await exchange(ws, 'register_host', { registration });
+  await hibernate(mf, 'Directory', 'private');
+  const update = { device_id: 'dev-0', room_id: 'live', peer_code: '987654321' };
+  assert.equal((await post(mf, 'announce', update)).status, 200);
+  assert.equal((await post(mf, 'announce', registration)).status, 503);
+  assert.equal((await lookup(mf, 'dev-0')).room_id, 'live');
+  assert.equal((await lookup(mf, '987-654-321')).device_id, 'dev-0');
+  assert.equal((await lookup(mf, 'live')).room_id, 'office');
+  assert.equal((await lookup(mf, 'OFFICE')).device_id, 'live');
+});
+
 async function receive(ws) {
   const message = await new Promise(resolve => ws.addEventListener('message', resolve, { once: true }));
   return JSON.parse(message.data);
@@ -311,6 +330,10 @@ test('定向打洞匹配连接和会话，只在本次响应中返回新地址',
     ready(other, payload.session_id, ['198.51.100.20:1000']);
     await exchange(other, 'heartbeat', { device_id: 'other' });
     ready(ws, 'wrong-session', ['198.51.100.21:1000']);
+    const error = await exchange(ws, 'punch_hole_ready', {
+      session_id: payload.session_id, host_addrs: Array(65).fill(host),
+    });
+    assert.equal(error.payload.code, 'bad_envelope');
     ready(ws, payload.session_id, [host, host, 'invalid', '198.51.100.10:17590']);
     const response = await result;
     assert.equal(response.status, 200);
@@ -385,16 +408,21 @@ test('打洞超时、设备切换和信令断开均回退目录结果，迟到�
   await expectFallback(closed);
 });
 
-test('无有效候选地址时不发 offer，重复设备注册后只使用新连接', async t => {
+test('重复注册释放旧连接、结束在途打洞，休眠后只有新连接接收有效 offer', { timeout: 5000 }, async t => {
   const mf = await start(t);
   const old = await signal(mf);
   const ws = await signal(mf);
   try {
     const registration = { device_id: 'desk' };
     await exchange(old, 'register_host', { registration: { ...registration, room_id: 'office' } });
+    const offer = receive(old);
+    const pending = post(mf, 'punch', { target: 'desk', controller_addrs: [controller] });
+    assert.equal((await offer).type, 'punch_hole_offer');
+    const closed = once(old, 'close');
     await exchange(ws, 'register_host', { registration });
-    const stale = await exchange(old, 'heartbeat', registration);
-    assert.equal(stale.payload.code, 'peer_not_registered');
+    assert.equal((await closed)[0].code, 1000);
+    assert.equal((await (await pending).json()).punched, false);
+    await hibernate(mf, 'Directory', 'private');
     let offers = 0;
     ws.addEventListener('message', event => {
       const frame = JSON.parse(event.data);

@@ -150,6 +150,17 @@ test('WSS 中继', { timeout: 28_000 }, async t => {
     await host.closed(1009);
   });
 
+  await t.test('纯 WS 仍能整帧转发 16 MiB 密文', limit, async () => {
+    const { host, controller } = await pair('ws-size');
+    const payload = new Uint8Array(16 * 1024 * 1024);
+    payload[0] = 0x7f;
+    payload[payload.length - 1] = 0xaa;
+    host.send(payload);
+    await controller.frame(payload);
+    host.close();
+    await controller.closed();
+  });
+
   for (const [name, payload] of [
     ['text', 'hello'],
     ['weak', Uint8Array.of(0x7d, 1, 2)],

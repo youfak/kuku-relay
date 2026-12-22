@@ -1,3 +1,12 @@
+export function relayKeyBytes(value) {
+  if (typeof value !== 'string') return null;
+  const key = value.trim();
+  if (key.length > 256 || /\p{Cc}/u.test(key) ||
+      key === 'kuku_replace_with_your_key' || key === 'kuku_your_secret_key_here') return null;
+  const bytes = new TextEncoder().encode(key);
+  return bytes.length >= 8 && bytes.length <= 256 ? bytes : null;
+}
+
 export const capabilities = {
   protocol_version: 2,
   max_parallel_lanes: 8,

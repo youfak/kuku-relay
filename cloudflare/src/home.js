@@ -57,8 +57,9 @@ const script = `
       resetResult();
       const token = key.value.trim();
       const size = encoder.encode(token).length;
-      if (size < 8 || size > 256) {
-        message.textContent = '请输入 8～256 字节的访问密钥（按 UTF-8 计算）。';
+      if (size < 8 || size > 256 || /\\p{Cc}/u.test(token) ||
+          token === 'kuku_replace_with_your_key' || token === 'kuku_your_secret_key_here') {
+        message.textContent = '请输入 8～256 字节的访问密钥，不要使用示例值或控制字符。';
         key.focus();
         return;
       }

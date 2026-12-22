@@ -82,8 +82,8 @@ npm run import-code -- https://kuku-relay.example.workers.dev
 
 - 入口支持共享密钥（UTF-8 8～256 字节）。优先读取 `?token=`，其次是 Bearer 和 `X-Kuku-Relay-Key`。建议使用请求头，防止 URL 日志保存密钥。受保护的非隧道入口和认证失败的 HTTP 隧道请求按来源 IP、边缘位置限制为每 60 秒 120 次。隧道的每次 HTTP 操作均需鉴权，合法流量不消耗该准入配额。
 - `GET /v1/relay/{session_id}?role=host|controller`：主房间一个 SQLite Durable Object，同房间同通道按先到先配对。主房间最多 128 条连接、32 个子通道，单通道最多 32 个等待端。支持 `__media` 等子通道，最后一对主桥退出会关闭子通道。
-- 使用 WebSocket Hibernation API 和连接附件恢复配对，用 DO Alarm 清理等待端。host 等 90 秒、controller 等 7.5 秒；实际关闭时间受闹钟调度影响。每个等待端最多暂存 16 条、共 64 KiB 的提前帧到 DO 存储，配对或退出后清理。已配对的媒体不写入存储。沿用 Rust 的二进制 KRP 帧头检查，不解密或验证客户端密文内容。
-- 目录 DO 提供 `/v1/self-hosted/{signal,announce,punch}` 的注册、心跳与定向查找；不广播设备列表。HTTP 登记与 WS 连接各限 64 个；40 秒后记录过期，HTTP 数据在后续访问时清理。只保留必要字段，快照超过 1900 字节时舍弃 targets。
+- 使用 WebSocket Hibernation API 和附件恢复配对。host 最多等待 90 秒、controller 最多等待 7.5 秒；实际关闭时间受调度影响。每个等待端提前帧最多 16 条、共 64 KiB。WS 使用 DO 存储与 Alarm；HTTP 只用内存和到期定时器。已配对的媒体不写入存储。中继只检查 KRP 帧头，不解密或验证客户端密文内容。
+- 目录 DO 提供 `/v1/self-hosted/{signal,announce,punch}` 的注册、心跳与定向查找，不广播设备列表。HTTP 登记与 WS 连接各限 64 个；同一设备重新注册会关闭旧信令连接。40 秒后记录过期不可见，精确访问、新增或别名查询时清理过期 HTTP 记录。已有设备续报和设备 ID 精确命中不再扫描整张 KV 表。快照超过 1900 字节时优先舍弃 targets。
 - 支持健康检查、能力查询、诊断 ping、whoami。不含原生 UDP 中继、同端口 STUN、Raw Stream、测速、完整信令扩展或社区节点功能。需要这些功能请用 [Rust 版](../README.zh-CN.md)。
 
 ## UDP 直连与外部 STUN
@@ -103,7 +103,8 @@ npm run import-code -- https://kuku-relay.example.workers.dev
 - `POST up`：单次最多 8 MiB、4096 帧。13 字节帧头依次为类型、u64 小端序号、u32 小端长度。请求参数 `seq` 从 1 递增，支持 64 批乱序、去重；0 表示直接发送。
 - `GET down`：开启流，先发保活，空闲每 12 秒保活，约 75 秒轮换。用已收到的 `ack` 恢复，新流替换旧流。已发送数据仅保留约 2 MiB 重放尾部。
 - `GET poll`：长轮询，`wait_ms` 默认 15000、上限 20000。`claim=1` 共享领取游标，`rewind=1` 回退至 ACK。没有新数据时返回保活帧。
-- `POST close`：关闭端点，通知对端 EOF。HTTP 缓存仅在内存中，房间总预算 32 MiB；空闲约 40 秒后清理。HTTP 使用期间房间不按纯 WS 方式休眠；重启或部署后需要重连。
+- `POST close`：关闭端点，通知对端 EOF。按最近的到期时间回收，空闲上限约 40 秒，关闭后为尚未读取的 EOF 预留 5 秒。HTTP 使用期间房间不按纯 WS 方式休眠；重启或部署后需要重连。
+- HTTP 房间缓冲预算 32 MiB / 65536 帧，另有 16 MiB 并发读入预算。WS → HTTP 的单帧载荷最大 8 MiB，必要时 EOF 在下一次读取返回；纯 WS 保留 16 MiB 上限。过大的混合帧会关闭对应通道（1009），不会截断或拆分密文。
 
 ## 免费额度怎么估算
 

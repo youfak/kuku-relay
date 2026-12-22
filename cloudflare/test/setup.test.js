@@ -25,4 +25,7 @@ test('导入码与 Rust QuickImportPayload 字段一致，保留密钥特殊字�
   assert.throws(() => importCode('http://test.workers.dev', key));
   assert.throws(() => importCode('https://test.workers.dev/healthz', key));
   assert.throws(() => importCode('https://test.workers.dev', 'short'));
+  for (const key of ['kuku_replace_with_your_key', 'kuku_your_secret_key_here', 'test\nrelay-key']) {
+    assert.throws(() => importCode('https://test.workers.dev', key));
+  }
 });

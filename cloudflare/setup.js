@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { relayKeyBytes } from './src/protocol.js';
 
 export function importCode(address, token) {
   const url = new URL(address);
@@ -9,8 +10,8 @@ export function importCode(address, token) {
     throw new Error('请使用部署输出的 https:// 或 wss:// 根地址，不带路径或凭证');
   }
   const key = typeof token === 'string' ? token.trim() : '';
-  if (Buffer.byteLength(key) < 8 || Buffer.byteLength(key) > 256) {
-    throw new Error('KUKU_RELAY_KEY 应为 8～256 字节');
+  if (!relayKeyBytes(key)) {
+    throw new Error('密钥须为 8～256 字节，请勿使用示例值或控制字符');
   }
   const ws_url = 'wss://' + url.host;
   const nodes = [{ name: ws_url, ws_url, access_token: key, connection_mode: 'auto' }];

@@ -1,4 +1,4 @@
-import { capabilities, failure, splitSession } from './protocol.js';
+import { capabilities, failure, relayKeyBytes, splitSession } from './protocol.js';
 import { homeResponse } from './home.js';
 export { RelayRoom } from './room.js';
 export { Directory } from './directory.js';
@@ -28,10 +28,9 @@ async function route(request, env) {
     return failure(403, 'HTTPS required');
   }
   if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
-  const key = encode(env.KUKU_RELAY_KEY?.trim() || '');
-  const configured = key.length >= 8 && key.length <= 256;
-  if (path === '/' && request.method === 'GET') return homeResponse(configured);
-  if (!configured) return failure(503, 'relay key not configured');
+  const key = relayKeyBytes(env.KUKU_RELAY_KEY);
+  if (path === '/' && request.method === 'GET') return homeResponse(Boolean(key));
+  if (!key) return failure(503, 'relay key not configured');
   if (request.method === 'GET') {
     if (path === '/healthz' || path === '/v1/healthz') {
       return Response.json({
@@ -55,7 +54,8 @@ async function route(request, env) {
   const ip = request.headers.get('CF-Connecting-IP') || '';
   const valid = await authorized(request, url, key);
   // 每批上行与轮询仍需认证，但不是一次新的 WS 握手。
-  if ((!http || !valid) && !(await env.ADMISSION.limit({ key: ip || 'unknown' })).success) {
+  const bucket = (valid ? 'open:' : 'fail:') + (ip || 'unknown');
+  if ((!http || !valid) && !(await env.ADMISSION.limit({ key: bucket })).success) {
     return failure(429, 'too many requests');
   }
   if (!valid) return failure(401, 'missing or invalid access key');
@@ -96,7 +96,9 @@ async function route(request, env) {
         dest.searchParams.set(name, value);
       }
     }
-    return env.ROOMS.getByName(base).fetch(dest.href, { method, headers, body: request.body });
+    return env.ROOMS.getByName(base).fetch(dest.href, {
+      method, headers, body: request.body, signal: request.signal,
+    });
   }
   return env.DIRECTORY.getByName('private').fetch('https://directory.internal' + path, {
     method: request.method, headers, body: request.body,
