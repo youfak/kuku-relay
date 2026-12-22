@@ -5,6 +5,7 @@ const MiB = 1024 * 1024;
 // 原生端按整条 KRP 消息解码；单帧可超过轮询目标大小，但不能超过接收硬上限。
 const MAX_PAYLOAD_BYTES = 8 * MiB;
 const MAX_POLL_BYTES = MAX_PAYLOAD_BYTES + HEADER_LEN;
+const REPLAY_EXPIRED = 'replay_window_expired';
 const binaryHeaders = {
   'Content-Type': 'application/octet-stream',
   'Cache-Control': 'no-store, no-transform',
@@ -13,18 +14,62 @@ const binaryHeaders = {
   'X-Kuku-Relay-Caps': JSON.stringify(capabilities),
 };
 
-export async function readBatch(body, reserve) {
+export async function readBatch(body, reserve, signal, timeoutMs = 30_000) {
   if (!body) return null;
+  const reader = body.getReader();
+  let stopped;
+  const stop = (status, message) => {
+    if (stopped) return;
+    stopped = Object.assign(new Error(message), { status });
+    // cancel 同步唤醒挂起的 read；不等待底层网络收尾才归还房间额度。
+    reader.cancel().catch(() => {});
+  };
+  const abort = () => stop(499, 'request cancelled');
+  const timer = setTimeout(() => stop(408, 'uplink read timeout'), timeoutMs);
+  signal?.addEventListener('abort', abort, { once: true });
   let size = 0;
-  const chunks = [];
-  for await (const chunk of body) {
-    if (!chunk.byteLength) continue;
-    size += chunk.byteLength;
-    if (size > MAX_BATCH_BYTES) throw Object.assign(new Error('uplink too large'), { status: 413 });
-    reserve(chunk.byteLength);
-    chunks.push(chunk);
+  let bytes;
+  try {
+    if (signal?.aborted) abort();
+    while (!stopped) {
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch {
+        stop(400, 'uplink read failed');
+        break;
+      }
+      const { done, value } = chunk;
+      if (done || stopped) break;
+      if (!value.byteLength) continue;
+      const next = size + value.byteLength;
+      if (next > MAX_BATCH_BYTES) throw Object.assign(new Error('uplink too large'), { status: 413 });
+      reserve(value.byteLength);
+      // 单块零拷贝；碎块按倍数扩容，避免大量小块耗尽对象内存。
+      if (!bytes) {
+        bytes = value;
+        size = next;
+        continue;
+      }
+      if (next > bytes.byteLength) {
+        const capacity = Math.min(MAX_BATCH_BYTES, Math.max(next, bytes.byteLength * 2));
+        const grown = new Uint8Array(capacity);
+        grown.set(bytes);
+        bytes = grown;
+      }
+      bytes.set(value, size);
+      size = next;
+    }
+  } catch (err) {
+    if (!stopped) reader.cancel().catch(() => {});
+    throw stopped ?? err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+    reader.releaseLock();
   }
-  return size ? decodeBatch(chunks.length === 1 ? chunks[0] : join(chunks, size)) : null;
+  if (stopped) throw stopped;
+  return size ? decodeBatch(bytes.subarray(0, size)) : null;
 }
 
 function join(chunks, size) {
@@ -76,6 +121,8 @@ export class HttpTunnel {
   buffered = 0;
   seq = 0n;
   claimed = 0n;
+  acked = 0n;
+  trimmed = 0n;
 
   get expiresAt() { return this.lastSeen + (this.closed ? 5000 : 40000); }
 
@@ -137,6 +184,7 @@ export class HttpTunnel {
     this.close();
     this.budget.release(this.buffered, this.frames.size);
     this.frames.clear();
+    this.trimmed = this.seq;
     this.buffered = 0;
   }
 
@@ -144,6 +192,7 @@ export class HttpTunnel {
     for (const [seq, frame] of this.frames) {
       if (seq > through || this.buffered <= keep) break;
       this.frames.delete(seq);
+      this.trimmed = seq;
       this.buffered -= frame.length;
       this.budget.release(frame.length, 1);
     }
@@ -151,16 +200,22 @@ export class HttpTunnel {
 
   ack(seq) {
     if (!this.closed) this.lastSeen = Date.now();
+    if (seq <= this.acked) return;
+    this.acked = seq;
     if (seq > this.claimed) this.claimed = seq;
-    if (seq > 0n) this.trim(seq);
+    this.trim(seq);
+  }
+
+  // 并发请求可以携带旧 ACK，但流式下行裁掉的未确认帧不能静默跳过。
+  replayExpired(cursor) {
+    return cursor < this.trimmed && this.acked < this.trimmed;
   }
 
   chunk(cursor, limit) {
+    if (this.replayExpired(cursor)) return null;
+    if (cursor < this.acked) cursor = this.acked;
     const chunks = [];
     let size = 0;
-    // trim 只删除前缀，剩余帧连续；不要在每次流式读取时遍历整个重放窗口。
-    const trimmed = this.seq - BigInt(this.frames.size);
-    if (cursor < trimmed) cursor = trimmed;
     while (cursor < this.seq) {
       const frame = this.frames.get(cursor + 1n);
       if (size && size + frame.length > limit) break;
@@ -180,16 +235,21 @@ export class HttpTunnel {
 
   async poll(q, ack, signal) {
     if (this.waiters.size >= 16) return failure(429, 'too many polls');
-    if (Number(q.get('rewind'))) {
-      this.claimed = ack;
+    const rewind = Number(q.get('rewind')) !== 0;
+    const claim = Number(q.get('claim')) !== 0;
+    const start = claim && !rewind && this.claimed > ack ? this.claimed : ack;
+    if (this.replayExpired(start)) return failure(410, REPLAY_EXPIRED);
+    this.ack(ack);
+    if (rewind) {
+      this.claimed = this.acked;
       this.notify();
     }
-    const claim = Number(q.get('claim')) !== 0;
     const end = Date.now() + Math.min(Number(q.get('wait_ms') ?? 15000), 20000);
     for (;;) {
       if (signal?.aborted) return failure(499, 'poll cancelled');
-      const start = claim && this.claimed > ack ? this.claimed : ack;
-      const { data, cursor, eof } = this.chunk(start, MiB);
+      const next = this.chunk(claim ? this.claimed : this.acked, MiB);
+      if (!next) return failure(410, REPLAY_EXPIRED);
+      const { data, cursor, eof } = next;
       if (claim) this.claimed = cursor;
       if (eof) this.onEof(this);
       if (data || Date.now() >= end) {
@@ -201,6 +261,8 @@ export class HttpTunnel {
   }
 
   down(cursor, signal) {
+    if (this.replayExpired(cursor)) return failure(410, REPLAY_EXPIRED);
+    this.ack(cursor);
     const epoch = ++this.epoch;
     this.notify();
     const end = Date.now() + 75000;
@@ -212,6 +274,7 @@ export class HttpTunnel {
         while (!cancelled) {
           if (signal?.aborted || epoch !== this.epoch || Date.now() >= end) return controller.close();
           const next = this.chunk(cursor, 256 * 1024);
+          if (!next) return controller.error(new Error(REPLAY_EXPIRED));
           if (next.data || Date.now() >= heartbeat) {
             if (!this.closed) this.lastSeen = Date.now();
             controller.enqueue(next.data ?? encodeFrame(0));

@@ -46,6 +46,9 @@
 
 ### 稳定性与安全设置（本分支 Rust 版）
 
+- 收到 Ctrl+C 或 SIGTERM 后拒绝新主会话，默认最多等待已有会话 8 秒。请给服务管理器留出更长的停机时间。`--max-sessions` 统计已配对会话，不包括等待中的连接。另设 TCP 上限时，请为信令、媒体、轮询及探针预留连接。
+- 启用 `--tls-only` 前，请先配置证书并将健康检查改为 HTTPS；反向代理到本机的明文回源也会被拒绝。该选项不改变 UDP 行为。
+- HTTP 隧道中未确认的数据已被移出重放窗口时，新下行请求返回 `410 replay_window_expired`，已开始的流报错结束。此时应重建会话，而非反复用同一个 ACK 重试。
 - 首次以后台服务或重定向方式启动时，请通过受保护的环境文件配置 `KUKU_RELAY_KEY`。不要把密钥写在命令行。原来使用示例值的节点需要换成独立随机密钥并重新导入。使用下方上游安装包时请核实所用版本，当前分支的策略只适用于对应构建。
 - `/healthz` 的 `ok` 表示当前是否接收新会话，不保证 UDP 从公网可达。UDP 端口占用时保留 TCP 中继，`udp_fast_enabled`、`supports_udp_fast` 和 `supports_stun_udp` 均为 `false`。反代应覆盖客户端传入的转发头；仅可信代理接入时再启用 `--trust-proxy`。
 - 每条 HTTP 隧道允许 8 个并发上传和 16 个并发轮询。单次上行最大 8 MiB / 4096 帧，读取超时 30 秒。上行就绪及乱序队列合计上限 24 MiB / 12288 帧，下行未确认队列上限 20 MiB / 4096 帧，单条 HTTP 下行载荷不超过 8 MiB。队列超限不会推进被拒批次的序号。这些是单隧道限制，不是进程总内存上限。公网部署请按容量配置 `--max-sessions`。
@@ -201,6 +204,9 @@ sudo userdel kuku-relay 2>/dev/null || true
 | `--public-ip` / `RELAY_PUBLIC_IP` | 启动信息中显示的公网 IP 或域名 | 自动探测本机出口 IP |
 | `--pubkey` / `KUKU_RELAY_PUBKEY` | 可选 64 位十六进制 Ed25519 公钥指纹 | 未设置 |
 | `--max-sessions` / `RELAY_MAX_SESSIONS` | 可选最大并发会话上限（`0` 表示无限制） | `0`（无限制） |
+| `--max-connections` / `RELAY_MAX_CONNECTIONS` | TCP 连接上限，包含升级后的 WebSocket | `0`（无限制） |
+| `--shutdown-grace` / `RELAY_SHUTDOWN_GRACE` | 停机等待已有会话结束的秒数（0～600） | `8` |
+| `--tls-only` / `RELAY_TLS_ONLY` | TCP 端口只接收 TLS 连接，含健康检查 | 关闭 |
 | `--tls-cert-dir` / `RELAY_TLS_CERT_DIR` | 可选 TLS 证书目录（自动识别 `fullchain.pem+privkey.pem` / `cert.pem+key.pem` / `tls.crt+tls.key` 等，每 30 秒零中断热更新） | 未设置 |
 | `--tls-cert` / `RELAY_TLS_CERT` | 可选 TLS 证书 PEM 文件路径（需与 `--tls-key` 成对使用，支持 30 秒热更新） | 未设置 |
 | `--tls-key` / `RELAY_TLS_KEY` | 可选 TLS 私钥 PEM 文件路径（需与 `--tls-cert` 成对使用） | 未设置 |

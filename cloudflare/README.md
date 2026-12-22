@@ -78,6 +78,11 @@ npm run import-code -- https://kuku-relay.example.workers.dev
 
 使用本地密钥部署的节点，升级时保留原密钥文件，更新代码后执行 `npm ci`、`npm test` 和 `npm run deploy:local`。一键部署的节点沿用云端 Secret，不要用新生成的本地密钥覆盖。重新部署可能令现有连接断开。若需回退云端版本，请在 Workers 的 Deployments 中选择兼容当前 DO 迁移的历史版本；本地撤销代码不会撤销云端发布或清除 DO 数据。
 
+## 部署后诊断
+
+- `GET /healthz` 只检查入口和密钥配置，不调用 Durable Objects。`npm run deploy` 从仓库的 `VERSION` 和 CI 提交号注入 `version`、`revision`（前 12 位），缺少信息时显示 `unknown`。二者与协议版本 `protocol_version` 无关。
+- `GET /v1/diag/ready` 需要认证，建议用 `X-Kuku-Relay-Key` 请求头。它并行读取独立测试房间和实际目录的保留键，分别返回 `rooms`、`directory` 的 `ok`、`timeout` 或 `error`。两项正常返回 200，任一失败或超过 1.5 秒返回 503。探针单独限流，同一实例可复用结果 5 秒。它不验证设备配对或端到端传输。
+
 ## 实现与边界
 
 - 入口支持共享密钥（UTF-8 8～256 字节）。优先读取 `?token=`，其次是 Bearer 和 `X-Kuku-Relay-Key`。建议使用请求头，防止 URL 日志保存密钥。受保护的非隧道入口和认证失败的 HTTP 隧道请求按来源 IP、边缘位置限制为每 60 秒 120 次。隧道的每次 HTTP 操作均需鉴权，合法流量不消耗该准入配额。
@@ -101,8 +106,10 @@ npm run import-code -- https://kuku-relay.example.workers.dev
 入口为 `/v1/relay-http/{session_id}/{操作}?role=host|controller`，与 WS 共用房间和配对队列。每个通道每个角色仅一个 HTTP 端点。
 
 - `POST up`：单次最多 8 MiB、4096 帧。13 字节帧头依次为类型、u64 小端序号、u32 小端长度。请求参数 `seq` 从 1 递增，支持 64 批乱序、去重；0 表示直接发送。
+- 每端点最多并发读取 8 个上传请求，每房间最多 64 个。并发超限返回 429，读入超时（30 秒）返回 408，超大批次或对端下行缓冲溢出返回 413。
 - `GET down`：开启流，先发保活，空闲每 12 秒保活，约 75 秒轮换。用已收到的 `ack` 恢复，新流替换旧流。已发送数据仅保留约 2 MiB 重放尾部。
 - `GET poll`：长轮询，`wait_ms` 默认 15000、上限 20000。`claim=1` 共享领取游标，`rewind=1` 回退至 ACK。没有新数据时返回保活帧。
+- `down` 或 `poll` 请求的未确认帧已移出重放窗口时，返回 `410 replay_window_expired`，已发送响应头的流会报错结束。请重建会话，不要跳过缺帧继续解码。
 - `POST close`：关闭端点，通知对端 EOF。按最近的到期时间回收，空闲上限约 40 秒，关闭后为尚未读取的 EOF 预留 5 秒。HTTP 使用期间房间不按纯 WS 方式休眠；重启或部署后需要重连。
 - HTTP 房间缓冲预算 32 MiB / 65536 帧，另有 16 MiB 并发读入预算。WS → HTTP 的单帧载荷最大 8 MiB，必要时 EOF 在下一次读取返回；纯 WS 保留 16 MiB 上限。过大的混合帧会关闭对应通道（1009），不会截断或拆分密文。
 

@@ -1,5 +1,6 @@
 import { capabilities, failure, relayKeyBytes, splitSession } from './protocol.js';
 import { homeResponse } from './home.js';
+import { readiness } from './readiness.js';
 export { RelayRoom } from './room.js';
 export { Directory } from './directory.js';
 
@@ -10,7 +11,8 @@ const directory = new Map([
   ['/v1/self-hosted/announce', 'POST'],
   ['/v1/self-hosted/punch', 'POST'],
 ]);
-const privateGets = new Set(['/v1/rendezvous/whoami', '/v1/peers', '/v1/self-hosted/peers']);
+const readyPath = '/v1/diag/ready';
+const privateGets = new Set([readyPath, '/v1/rendezvous/whoami', '/v1/peers', '/v1/self-hosted/peers']);
 
 async function authorized(request, url, key) {
   const auth = request.headers.get('authorization') || '';
@@ -33,8 +35,14 @@ async function route(request, env) {
   if (!key) return failure(503, 'relay key not configured');
   if (request.method === 'GET') {
     if (path === '/healthz' || path === '/v1/healthz') {
+      const version = env.KUKU_RELAY_VERSION;
+      const revision = env.KUKU_RELAY_REVISION;
       return Response.json({
         ok: true, runtime: 'kuku-relay', mode: 'self_hosted', platform: 'cloudflare',
+        version: typeof version === 'string' && /^\d{1,8}(?:\.\d{1,8}){2,3}$/.test(version)
+          ? version : 'unknown',
+        revision: typeof revision === 'string' && /^[0-9a-f]{12}$/i.test(revision)
+          ? revision : 'unknown',
         protocol_version: 2, auth_required: true, tls_enabled: true, udp_fast_enabled: false,
         draining: false, auto_update_enabled: false, capabilities,
       });
@@ -54,12 +62,14 @@ async function route(request, env) {
   const ip = request.headers.get('CF-Connecting-IP') || '';
   const valid = await authorized(request, url, key);
   // 每批上行与轮询仍需认证，但不是一次新的 WS 握手。
-  const bucket = (valid ? 'open:' : 'fail:') + (ip || 'unknown');
+  // 已认证的只读探针单独计数，不与正常会话竞争握手额度。
+  const bucket = valid && path === readyPath ? 'ready' : (valid ? 'open:' : 'fail:') + (ip || 'unknown');
   if ((!http || !valid) && !(await env.ADMISSION.limit({ key: bucket })).success) {
     return failure(429, 'too many requests');
   }
   if (!valid) return failure(401, 'missing or invalid access key');
 
+  if (path === readyPath) return readiness(env);
   if (path === '/v1/rendezvous/whoami') {
     return Response.json({ observed_ip: ip, observed_addr: ip, protocol_version: 2,
       server_pubkey_hex: null, node_pubkey_hex: null });

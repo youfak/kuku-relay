@@ -46,6 +46,9 @@ The [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) and 
 
 ### Stability and security (native builds from this fork)
 
+- On Ctrl+C or SIGTERM the relay stops admitting new primary sessions and waits up to 8 seconds for active sessions by default. Allow more time than this in the service manager. The session cap counts paired sessions, not waiting sockets; set a separate TCP cap with room for signal channels, media, polls and probes.
+- Enable `--tls-only` only after installing a certificate and switching health checks to HTTPS. It also rejects plaintext from a local reverse proxy. It does not change UDP behavior.
+- If a requested HTTP replay range has been evicted before acknowledgement, a new download returns `410 replay_window_expired` instead of skipping data. Rebuild the session rather than retrying the same ACK. An already-started stream terminates with an error.
 - Supply `KUKU_RELAY_KEY` from a protected environment file for unattended startup. Avoid putting keys in command arguments. Replace sample values with a unique random key and re-import on both devices. The upstream downloads below may not include this fork's changes.
 - A healthy `/healthz` response does not establish external UDP reachability. When UDP binding fails, TCP remains available and `udp_fast_enabled`, `supports_udp_fast` and `supports_stun_udp` are false. Use `--trust-proxy` only with trusted proxies that overwrite incoming forwarding headers.
 - Each HTTP tunnel allows eight concurrent uploads and 16 polls. Each batch is limited to 8 MiB and 4096 frames with a 30-second read timeout. The inbound ready and reorder queues share a 24 MiB / 12288-frame limit. Unacknowledged downloads are limited to 20 MiB / 4096 frames, at most 8 MiB per payload. Rejected batches do not advance the sequence number. These limits are per tunnel, not process-wide. Size `--max-sessions` for your host.
@@ -202,6 +205,9 @@ sudo userdel kuku-relay 2>/dev/null || true
 | `--public-ip` / `RELAY_PUBLIC_IP` | Public IP or domain shown in startup summary | Auto-detected outbound IP |
 | `--pubkey` / `KUKU_RELAY_PUBKEY` | Optional 64-hex Ed25519 public key fingerprint | Unset |
 | `--max-sessions` / `RELAY_MAX_SESSIONS` | Optional concurrent session ceiling (`0` = unlimited) | `0` (Unlimited) |
+| `--max-connections` / `RELAY_MAX_CONNECTIONS` | Live TCP socket limit, including upgraded WebSockets | `0` (Unlimited) |
+| `--shutdown-grace` / `RELAY_SHUTDOWN_GRACE` | Session drain timeout in seconds (0–600) | `8` |
+| `--tls-only` / `RELAY_TLS_ONLY` | Require TLS on the TCP listener, including probes | Off |
 | `--tls-cert-dir` / `RELAY_TLS_CERT_DIR` | Optional TLS certificate folder (auto-discovers `fullchain.pem+privkey.pem`, `cert.pem+key.pem`, `tls.crt+tls.key`, etc., with 30s auto hot-reload) | Unset |
 | `--tls-cert` / `RELAY_TLS_CERT` | Optional TLS fullchain PEM path (pair with `--tls-key`; 30s hot-reload) | Unset |
 | `--tls-key` / `RELAY_TLS_KEY` | Optional TLS private key PEM path (pair with `--tls-cert`) | Unset |

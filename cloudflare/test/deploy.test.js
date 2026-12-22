@@ -6,6 +6,7 @@ const key = 'KUKU_RELAY_KEY';
 const fake = 'fixture-that-must-not-be-logged';
 const ok = stdout => ({ status: 0, stdout });
 const listed = ok(JSON.stringify([{ name: key, type: 'secret_text' }]));
+const unknownBuild = ['--var', 'KUKU_RELAY_VERSION:unknown', '--var', 'KUKU_RELAY_REVISION:unknown'];
 
 function simulate(args, list, options = {}) {
   const calls = [];
@@ -16,11 +17,22 @@ function simulate(args, list, options = {}) {
     },
     readKey: () => JSON.stringify({ [key]: fake }),
     ciName: '',
+    version: '',
+    revision: '',
     ...options,
   });
   assert.ok(!JSON.stringify({ calls, result }).includes(fake));
   return { calls, result };
 }
+
+test('仅注入符合格式的版本和提交短 ID，不把任意环境值写入公开变量', () => {
+  const { calls } = simulate(['--dry-run'], null, { version: '0.1.9.029', revision: 'a'.repeat(40) });
+  assert.deepEqual(calls[0].slice(2), [
+    '--var', 'KUKU_RELAY_VERSION:0.1.9.029', '--var', 'KUKU_RELAY_REVISION:aaaaaaaaaaaa', '--dry-run',
+  ]);
+  const invalid = simulate(['--dry-run'], null, { version: fake, revision: fake });
+  assert.deepEqual(invalid.calls, [['deploy', '--keep-vars', ...unknownBuild, '--dry-run']]);
+});
 
 test('云端：预检和部署指向同一个 Worker，密钥只按类型确认', () => {
   for (const [args, ciName] of [[[], 'demo-cf'], [['--name', 'demo-cf'], '']]) {
@@ -28,7 +40,7 @@ test('云端：预检和部署指向同一个 Worker，密钥只按类型确认'
     assert.equal(result.ok, true);
     assert.deepEqual(calls, [
       ['secret', 'list', '--format', 'json', '--name', 'demo-cf'],
-      ['deploy', '--keep-vars', '--name', 'demo-cf'],
+      ['deploy', '--keep-vars', '--name', 'demo-cf', ...unknownBuild],
     ]);
   }
 });
@@ -48,7 +60,7 @@ test('缺失、明文、无权限或列表异常均在 deploy 前失败，不打
 
 test('仅显式本地部署使用密钥文件，拒绝不合规或夹带其他字段的 JSON', () => {
   const { calls } = simulate(['--local-key'], null);
-  assert.deepEqual(calls, [['deploy', '--keep-vars', '--secrets-file', '.relay-secret.json']]);
+  assert.deepEqual(calls, [['deploy', '--keep-vars', ...unknownBuild, '--secrets-file', '.relay-secret.json']]);
   for (const body of ['{', '{}', '{"KUKU_RELAY_KEY":"short"}',
     JSON.stringify({[key]: '汉'.repeat(86)}), JSON.stringify({[key]: fake, OTHER: fake})]) {
     const { calls, result } = simulate(['--local-key'], null, { readKey: () => body });
@@ -59,7 +71,7 @@ test('仅显式本地部署使用密钥文件，拒绝不合规或夹带其他�
 
 test('预演不访问账号；参数或目标冲突不触发任一命令', () => {
   const { calls } = simulate(['--dry-run', '--outdir', '../dist'], null);
-  assert.deepEqual(calls, [['deploy', '--keep-vars', '--dry-run', '--outdir', '../dist']]);
+  assert.deepEqual(calls, [['deploy', '--keep-vars', ...unknownBuild, '--dry-run', '--outdir', '../dist']]);
   for (const args of [['--name', 'another'], ['--name'], ['--var', fake], ['--config', 'other.json']]) {
     const { calls, result } = simulate(args, listed, { ciName: 'demo' });
     assert.equal(result.ok, false);

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { start, headers } from './fixture.js';
+import { readiness } from '../src/readiness.js';
 
 test('历史 Compose 占位值不应作为有效凭证', async t => {
   const value = 'kuku_replace_with_your_key';
@@ -16,15 +17,70 @@ test('missing secret fails closed, including readiness', async t => {
   const page = await (await mf.dispatchFetch('https://relay.test/')).text();
   assert.match(page, /id="setup"/);
   assert.doesNotMatch(page, /type="password"/);
-  for (const path of ['/healthz', '/v1/peers', '/v1/relay/r?role=host']) {
+  for (const path of ['/healthz', '/v1/diag/ready', '/v1/peers', '/v1/relay/r?role=host']) {
     const res = await mf.dispatchFetch('https://relay.test' + path, { headers });
     assert.equal(res.status, 503);
   }
 });
 
+test('公开健康页区分构建版本和协议版本；只读就绪诊断需要密钥', async t => {
+  const mf = await start(t, undefined, {
+    KUKU_RELAY_VERSION: '0.1.9.0042', KUKU_RELAY_REVISION: '123456789abc',
+  });
+  for (const path of ['/healthz', '/v1/healthz']) {
+    const health = await (await mf.dispatchFetch('https://relay.test' + path)).json();
+    assert.equal(health.version, '0.1.9.0042');
+    assert.equal(health.revision, '123456789abc');
+    assert.equal(health.protocol_version, 2);
+    assert.equal(health.components, undefined);
+  }
+  const url = 'https://relay.test/v1/diag/ready';
+  assert.equal((await mf.dispatchFetch(url)).status, 401);
+  assert.equal((await mf.dispatchFetch(url, { method: 'POST', headers })).status, 405);
+  const res = await mf.dispatchFetch(url, { headers });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await res.json(), { ok: true, components: { rooms: 'ok', directory: 'ok' } });
+  assert.equal((await mf.dispatchFetch(url + '?token=bad', { headers })).status, 401);
+});
+
+test('只读探针使用固定对象，短暂复用脱敏结果，超时不掩盖其他组件状态', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const calls = [];
+  const binding = ready => ({ getByName(name) { calls.push(name); return { ready }; } });
+  const env = {
+    ROOMS: binding(() => 'rooms'),
+    DIRECTORY: binding(() => new Promise(() => {})),
+  };
+  const pending = readiness(env);
+  assert.deepEqual(calls, ['/diag/ready', 'private']);
+  t.mock.timers.tick(2000);
+  const failed = await pending;
+  assert.equal(failed.status, 503);
+  assert.deepEqual(await failed.json(), { ok: false, components: { rooms: 'ok', directory: 'timeout' } });
+  env.DIRECTORY = binding(() => 'directory');
+  assert.equal((await readiness(env)).status, 503);
+  assert.equal(calls.length, 2);
+  t.mock.timers.tick(5000);
+  assert.equal((await readiness(env)).status, 200);
+  assert.equal((await (await readiness(env)).json()).ok, true);
+  assert.equal(calls.length, 4);
+});
+
+test('探针拒绝错配绑定，组件异常和缺失均返回脱敏 503', async () => {
+  for (const ROOMS of [undefined, { getByName() { throw new Error('private details'); } }]) {
+    const DIRECTORY = { getByName: () => ({ ready: () => 'rooms' }) };
+    const res = await readiness({ ROOMS, DIRECTORY });
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { ok: false, components: { rooms: 'error', directory: 'error' } });
+  }
+});
+
 test('节点首页只提供本地导入工具，不回显服务端密钥', async t => {
   const secret = 'fixture-key-must-never-appear-in-html';
-  const mf = await start(t, secret);
+  const mf = await start(t, secret, { KUKU_RELAY_VERSION: secret });
+  const health = await (await mf.dispatchFetch('https://relay.test/healthz')).json();
+  assert.equal(health.version, 'unknown');
   const response = await mf.dispatchFetch('https://relay.test/');
   assert.equal(response.status, 200);
   assert.match(response.headers.get('content-type'), /text\/html/);

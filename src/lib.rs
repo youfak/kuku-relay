@@ -13,6 +13,8 @@
 
 pub mod ext;
 pub(crate) mod http_relay;
+mod listener;
+pub use listener::{ListenerOptions, serve_dual_mode_listener, serve_relay_listener};
 pub mod updater;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -539,6 +541,7 @@ struct PrimarySubstreamGroup {
 
 struct PrimaryBridgeGuard {
     state: Arc<RelayState>,
+    _slot: ActiveSessionGuard,
     base_sid: String,
     completed: bool,
 }
@@ -600,7 +603,9 @@ struct UdpSessionPair {
 
 struct PendingStreamPipe {
     tx_to_peer: mpsc::Sender<bytes::Bytes>,
-    rx_from_peer: Option<mpsc::Receiver<bytes::Bytes>>,
+    rx_from_peer: mpsc::Receiver<bytes::Bytes>,
+    host: bool,
+    slot: Arc<std::sync::OnceLock<ActiveSessionGuard>>,
     created_at_ms: u64,
 }
 
@@ -659,6 +664,8 @@ pub struct RelayState {
     max_session_kbps: u32,
     trust_proxy: bool,
     pub active_sessions: AtomicUsize,
+    local_draining: AtomicBool,
+    sessions_idle: tokio::sync::Notify,
     pub total_bytes_relayed: AtomicU64,
     pub rx_bytes_total: AtomicU64,
     pub tx_bytes_total: AtomicU64,
@@ -1012,6 +1019,8 @@ impl RelayState {
             max_session_kbps,
             trust_proxy,
             active_sessions: AtomicUsize::new(0),
+            local_draining: AtomicBool::new(false),
+            sessions_idle: tokio::sync::Notify::new(),
             total_bytes_relayed: AtomicU64::new(0),
             rx_bytes_total: AtomicU64::new(0),
             tx_bytes_total: AtomicU64::new(0),
@@ -1062,6 +1071,50 @@ impl RelayState {
 
     pub fn udp_enabled(&self) -> bool {
         self.active_udp_port.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.local_draining.load(Ordering::SeqCst) || self.draining.load(Ordering::Acquire)
+    }
+
+    /// 本地停机优先于云端心跳。排空期间继续处理已配对会话的 HTTP 轮询和子流。
+    pub async fn drain_sessions(&self, grace: Duration) -> bool {
+        self.local_draining.store(true, Ordering::SeqCst);
+        let wait = async {
+            loop {
+                let notified = self.sessions_idle.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.active_sessions.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(grace, wait).await.is_ok()
+    }
+
+    // 入口处的计数只能快速拒绝。所有传输必须在真正配对时原子占位。
+    fn try_acquire_session(self: &Arc<Self>) -> Option<ActiveSessionGuard> {
+        let mut active = self.active_sessions.load(Ordering::Relaxed);
+        loop {
+            if self.is_draining() || (self.max_sessions > 0 && active >= self.max_sessions) {
+                return None;
+            }
+            match self.active_sessions.compare_exchange_weak(
+                active,
+                active.checked_add(1)?,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let slot = ActiveSessionGuard(Arc::downgrade(self));
+                    // 在检查和占位之间收到停机请求时，立即归还名额。
+                    return (!self.is_draining()).then_some(slot);
+                }
+                Err(current) => active = current,
+            }
+        }
     }
 
     // 统一 HTTP、WS、健康检查的能力快照，端口为 0 时不宣告 UDP 服务。
@@ -1229,6 +1282,7 @@ impl RelayState {
         self: &Arc<Self>,
         primary_sid: &str,
     ) -> Option<(watch::Receiver<bool>, PrimaryBridgeGuard)> {
+        let slot = self.try_acquire_session()?;
         let sidx = hash_shard(primary_sid, SESSION_SHARDS);
         let now = now_epoch_ms();
         let mut g = self.substream_cancel_shards[sidx].write().ok()?;
@@ -1248,6 +1302,7 @@ impl RelayState {
             grp.cancel_tx.subscribe(),
             PrimaryBridgeGuard {
                 state: Arc::clone(self),
+                _slot: slot,
                 base_sid: primary_sid.to_owned(),
                 completed: false,
             },
@@ -2858,80 +2913,6 @@ async fn relay_cors_middleware(req: Request, next: axum::middleware::Next) -> Re
     resp
 }
 
-/// Serves `app` on `listener`, automatically multiplexing TLS (`wss://` + `https://` HTTP/1.1 &
-/// HTTP/2 via `0x16` ClientHello byte-peeking when `state.set_tls_pem` is configured) and plain
-/// TCP (`ws://` + `http://`) on the same port.
-pub async fn serve_dual_mode_listener<F>(
-    listener: tokio::net::TcpListener,
-    state: Arc<RelayState>,
-    app: Router,
-    shutdown: F,
-) -> std::io::Result<()>
-where
-    F: std::future::Future<Output = ()> + Send,
-{
-    tokio::pin!(shutdown);
-    loop {
-        let accepted = tokio::select! {
-            biased;
-            _ = &mut shutdown => break,
-            res = listener.accept() => res,
-        };
-        let Ok((mut tcp_stream, remote_addr)) = accepted else {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            continue;
-        };
-        tune_accepted_tcp_stream(&mut tcp_stream);
-        let tls_opt = state.tls_acceptor.read().ok().and_then(|g| g.clone());
-        let app_conn = app.clone();
-        tokio::spawn(async move {
-            serve_dual_mode_tcp_conn(tcp_stream, remote_addr, tls_opt, app_conn).await;
-        });
-    }
-    Ok(())
-}
-
-async fn serve_dual_mode_tcp_conn(
-    tcp_stream: tokio::net::TcpStream,
-    remote_addr: SocketAddr,
-    tls_opt: Option<tokio_rustls::TlsAcceptor>,
-    app: Router,
-) {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
-    use tower_service::Service;
-
-    let svc =
-        hyper::service::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
-            req.extensions_mut().insert(ConnectInfo(remote_addr));
-            let mut router = app.clone();
-            async move { router.call(req.map(Body::new)).await }
-        });
-
-    if let Some(acceptor) = tls_opt {
-        let mut first_byte = [0u8; 1];
-        let is_tls_client_hello = matches!(
-            tokio::time::timeout(Duration::from_secs(5), tcp_stream.peek(&mut first_byte)).await,
-            Ok(Ok(1)) if first_byte[0] == 0x16
-        );
-        if is_tls_client_hello {
-            let Ok(Ok(tls_stream)) =
-                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream)).await
-            else {
-                return;
-            };
-            let _ = AutoConnBuilder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
-                .await;
-            return;
-        }
-    }
-
-    let _ = AutoConnBuilder::new(TokioExecutor::new())
-        .serve_connection_with_upgrades(TokioIo::new(tcp_stream), svc)
-        .await;
-}
-
 pub fn build_router(state: Arc<RelayState>) -> Router {
     let stream_routes = Router::new()
         .route(
@@ -3065,7 +3046,7 @@ async fn verify_diag_speedtest_guarded(
                 .into_response(),
         );
     }
-    if state.draining.load(Ordering::Relaxed) {
+    if state.is_draining() {
         return Some(
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -3153,7 +3134,7 @@ fn extract_peer_ip(trust_proxy: bool, headers: &HeaderMap, peer: Option<SocketAd
 }
 
 async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
-    let draining = state.draining.load(Ordering::Relaxed);
+    let draining = state.is_draining();
     let caps = state.capabilities();
     let mode = if state.config.contributed.is_some() {
         "community_contributed"
@@ -3883,6 +3864,9 @@ async fn ws_self_hosted_signal_upgrade(
     Query(q): Query<TokenQuery>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    if state.is_draining() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "relay node is draining").into_response();
+    }
     if state.config.contributed.is_some() {
         return (
             StatusCode::FORBIDDEN,
@@ -4384,6 +4368,9 @@ async fn ws_relay_upgrade(
     }
     let (base_sid, substream_tag) = split_substream_sid(clean_sid);
     let is_substream = substream_tag.is_some();
+    if state.is_draining() && !is_substream {
+        return (StatusCode::SERVICE_UNAVAILABLE, "relay node is draining").into_response();
+    }
     if is_substream && !state.has_registered_primary_session(base_sid) {
         return (
             StatusCode::FORBIDDEN,
@@ -4397,13 +4384,6 @@ async fn ws_relay_upgrade(
     let provided = extract_request_token(&headers, &q.token);
     let (verified_tok, max_bytes_grant, ticket_max_kbps) =
         if let Some(ref contrib) = state.config.contributed {
-            if state.draining.load(Ordering::Relaxed) && !is_substream {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({ "error": "relay node is draining" })),
-                )
-                    .into_response();
-            }
             let now = now_epoch_ms();
             match verify_contributed_hmac_ticket(
                 provided,
@@ -4471,12 +4451,7 @@ async fn ws_relay_upgrade(
             )
                 .into_response();
         }
-    } else {
-        state.mark_primary_registered(base_sid);
-    }
-
-    if !is_substream
-        && state.max_sessions > 0
+    } else if state.max_sessions > 0
         && state.active_sessions.load(Ordering::Relaxed) >= state.max_sessions
     {
         return (
@@ -4484,6 +4459,8 @@ async fn ws_relay_upgrade(
             Json(serde_json::json!({ "error": "max_sessions ceiling reached" })),
         )
             .into_response();
+    } else {
+        state.mark_primary_registered(base_sid);
     }
 
     let caps_str = state.capabilities().to_string();
@@ -4543,10 +4520,7 @@ async fn http_stream_tunnel(
         )
             .into_response();
     }
-    if state.config.contributed.is_some()
-        && state.draining.load(Ordering::Relaxed)
-        && substream_tag.is_none()
-    {
+    if state.is_draining() && substream_tag.is_none() {
         return (StatusCode::SERVICE_UNAVAILABLE, "relay node is draining").into_response();
     }
     let provided = extract_request_token(&headers, &q.token);
@@ -4605,11 +4579,7 @@ async fn http_stream_tunnel(
             )
                 .into_response();
         }
-    } else {
-        state.mark_primary_registered(base_sid);
-    }
-    if substream_tag.is_none()
-        && state.max_sessions > 0
+    } else if state.max_sessions > 0
         && state.active_sessions.load(Ordering::Relaxed) >= state.max_sessions
     {
         return (
@@ -4621,45 +4591,49 @@ async fn http_stream_tunnel(
     let pipe_key = format!("{clean_sid}__stream");
     let sidx = hash_shard(&pipe_key, SESSION_SHARDS);
     let now = now_epoch_ms();
-    let (my_tx, my_rx) = mpsc::channel::<bytes::Bytes>(64);
-    let paired_opt = {
+    let host = role == "host";
+    // 查找、占位和入队必须在同一把锁内，避免同时到达的两端都成为等待者。
+    let (tx_to_peer, rx_from_peer, slot) = {
         let mut guard = state.stream_shards[sidx].lock().await;
-        if let Some(queue) = guard.get_mut(&pipe_key) {
-            queue.retain(|s| now.saturating_sub(s.created_at_ms) < PENDING_SESSION_TTL_MS);
-        }
-        if let Some(queue) = guard.get_mut(&pipe_key)
-            && let Some(mut entry) = queue.pop_front()
-            && let Some(peer_rx) = entry.rx_from_peer.take()
-        {
+        let queue = guard.entry(pipe_key.clone()).or_default();
+        queue.retain(|s| {
+            !s.tx_to_peer.is_closed() && now.saturating_sub(s.created_at_ms) < PENDING_SESSION_TTL_MS
+        });
+        if let Some(index) = queue.iter().position(|s| s.host != host) {
+            if substream_tag.is_none() {
+                let Some(permit) = state.try_acquire_session() else {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "relay unavailable").into_response();
+                };
+                if queue[index].slot.set(permit).is_err() {
+                    return StatusCode::CONFLICT.into_response();
+                }
+            }
+            let entry = queue.remove(index).expect("matched under shard lock");
             if queue.is_empty() {
                 guard.remove(&pipe_key);
             }
-            Some((entry.tx_to_peer, peer_rx))
+            (entry.tx_to_peer, entry.rx_from_peer, entry.slot)
         } else {
-            None
-        }
-    };
-    let (tx_to_peer, rx_from_peer) = if let Some(pair) = paired_opt {
-        let _ = my_tx;
-        let _ = my_rx;
-        pair
-    } else {
-        let (peer_in_tx, peer_in_rx) = mpsc::channel::<bytes::Bytes>(64);
-        {
-            let mut guard = state.stream_shards[sidx].lock().await;
-            let q = guard.entry(pipe_key).or_default();
-            if q.len() >= 16 {
+            if queue.len() >= 16 {
                 return (StatusCode::SERVICE_UNAVAILABLE, "pending stream queue full")
                     .into_response();
             }
-            q.push_back(PendingStreamPipe {
+            let (my_tx, my_rx) = mpsc::channel::<bytes::Bytes>(64);
+            let (peer_in_tx, peer_in_rx) = mpsc::channel::<bytes::Bytes>(64);
+            let slot = Arc::new(std::sync::OnceLock::new());
+            queue.push_back(PendingStreamPipe {
                 tx_to_peer: my_tx,
-                rx_from_peer: Some(peer_in_rx),
+                rx_from_peer: peer_in_rx,
+                slot: Arc::clone(&slot),
+                host,
                 created_at_ms: now,
             });
+            (peer_in_tx, my_rx, slot)
         }
-        (peer_in_tx, my_rx)
     };
+    if substream_tag.is_none() {
+        state.mark_primary_registered(base_sid);
+    }
     let mut cancel_rx_opt = state.subscribe_substream_shutdown(base_sid);
     let out_cancel_rx_opt = state.subscribe_substream_shutdown(base_sid);
     let stream_meter = state
@@ -4669,9 +4643,11 @@ async fn http_stream_tunnel(
         .map(|_| state.get_or_create_meter(base_sid, max_bytes_grant));
     let is_ctrl_sender = role == "controller";
     let st_in = Arc::clone(&state);
+    let input_slot = Arc::clone(&slot);
     let mut in_stream = req.into_body().into_data_stream();
     const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
     tokio::spawn(async move {
+        let _slot = input_slot;
         let _pipe_guard = stream_meter.as_ref().map(|m| {
             m.active_pipes.fetch_add(1, Ordering::Relaxed);
             MeterPipeGuard(Arc::clone(m))
@@ -4746,14 +4722,17 @@ async fn http_stream_tunnel(
             st_in.total_bytes_relayed.fetch_add(n, Ordering::Relaxed);
             st_in.rx_bytes_total.fetch_add(n, Ordering::Relaxed);
             st_in.tx_bytes_total.fetch_add(n, Ordering::Relaxed);
-            if tx_to_peer.send(out_chunk).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(WRITE_TIMEOUT, tx_to_peer.send(out_chunk)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
     });
     let out_stream = futures_util::stream::unfold(
-        (rx_from_peer, out_cancel_rx_opt),
-        |(mut rx, mut cancel_opt)| async move {
+        (rx_from_peer, out_cancel_rx_opt, slot),
+        |(mut rx, mut cancel_opt, slot)| async move {
             if cancel_opt.as_ref().is_some_and(|c| *c.borrow()) {
                 return None;
             }
@@ -4769,7 +4748,7 @@ async fn http_stream_tunnel(
                     .ok()
                     .flatten()
             };
-            item.map(|b| (Ok::<bytes::Bytes, std::io::Error>(b), (rx, cancel_opt)))
+            item.map(|b| (Ok::<bytes::Bytes, std::io::Error>(b), (rx, cancel_opt, slot)))
         },
     );
     Response::builder()
@@ -5161,10 +5140,14 @@ async fn handle_relay_pair_with_timeouts(
     .await;
 }
 
-struct ActiveSessionGuard<'a>(&'a AtomicUsize);
-impl Drop for ActiveSessionGuard<'_> {
+struct ActiveSessionGuard(std::sync::Weak<RelayState>);
+impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if let Some(state) = self.0.upgrade()
+            && state.active_sessions.fetch_sub(1, Ordering::SeqCst) == 1
+        {
+            state.sessions_idle.notify_waiters();
+        }
     }
 }
 
@@ -5587,6 +5570,25 @@ async fn bridge_two_peers(
 ) {
     let (base_sid, sub_tag) = split_substream_sid(session_id);
     let is_media_lane = sub_tag.is_some();
+    if !is_media_lane && bridge_lease.is_none() {
+        // 两端握手后才出现的并发竞争：拒绝转发，不把主桥错误地当作子流。
+        for ep in [host_ep, ctrl_ep] {
+            match ep {
+                RelayEndpoint::Http(hub) => hub.mark_peer_closed(),
+                RelayEndpoint::Ws(mut ws) | RelayEndpoint::PreReadWs { mut ws, .. } => {
+                    let close = axum::extract::ws::CloseFrame {
+                        code: 1013,
+                        reason: "relay unavailable; retry later".into(),
+                    };
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1), ws.send(Message::Close(Some(close))),
+                    ).await;
+                }
+            }
+        }
+        state.cleanup_unpaired_waiter(session_id, base_sid, false).await;
+        return;
+    }
     let effective_kbps = if ticket_max_kbps > 0 && state.max_session_kbps > 0 {
         ticket_max_kbps.min(state.max_session_kbps)
     } else if ticket_max_kbps > 0 {
@@ -5611,16 +5613,10 @@ async fn bridge_two_peers(
         drop(bridge_lease);
         (state.subscribe_substream_shutdown(base_sid), None)
     } else {
-        match bridge_lease.or_else(|| state.begin_primary_bridge(session_id)) {
+        match bridge_lease {
             Some((rx, guard)) => (Some(rx), Some(guard)),
             None => (None, None),
         }
-    };
-    let _active_guard = if !is_media_lane {
-        state.active_sessions.fetch_add(1, Ordering::Relaxed);
-        Some(ActiveSessionGuard(&state.active_sessions))
-    } else {
-        None
     };
 
     let udp_sid = derive_udp_sid(session_id);
@@ -5762,6 +5758,9 @@ async fn bridge_two_peers(
 }
 
 #[cfg(test)]
+mod resilience_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5809,7 +5808,7 @@ mod tests {
         http_request_with_headers(port, method, path, &[], body).await
     }
 
-    async fn ws_connect(port: u16, path: &str) -> Result<(TcpStream, Vec<u8>), u16> {
+    pub(super) async fn ws_connect(port: u16, path: &str) -> Result<(TcpStream, Vec<u8>), u16> {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
@@ -5840,7 +5839,7 @@ mod tests {
         }
     }
 
-    fn encode_client_binary_frame(payload: &[u8]) -> Vec<u8> {
+    pub(super) fn encode_client_binary_frame(payload: &[u8]) -> Vec<u8> {
         let mask = [0x11u8, 0x22, 0x33, 0x44];
         let mut out = Vec::with_capacity(6 + payload.len());
         out.push(0x82);
@@ -7344,6 +7343,24 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
+
+        // 同一证书在严格模式下仍提供 HTTPS，但绝不能回落到明文。
+        let strict = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let strict_port = strict.local_addr().unwrap().port();
+        let (strict_stop, stopped) = oneshot::channel();
+        let strict_server = tokio::spawn(serve_relay_listener(
+            strict,
+            Arc::clone(&state),
+            build_router(Arc::clone(&state)),
+            ListenerOptions { tls_only: true, max_connections: 8 },
+            async { let _ = stopped.await; },
+        ));
+        assert_eq!(https_client.get(format!("https://127.0.0.1:{strict_port}/healthz"))
+            .send().await.unwrap().status(), 200);
+        assert!(https_client.get(format!("http://127.0.0.1:{strict_port}/healthz"))
+            .send().await.is_err());
+        strict_stop.send(()).unwrap();
+        strict_server.await.unwrap().unwrap();
 
         // `/healthz` over HTTPS advertises `supports_http_tunnel: true` & `tls_enabled: true` + CORS
         let hz_resp = https_client

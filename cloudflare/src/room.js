@@ -9,6 +9,8 @@ const MAX_LANES = 32;
 const MAX_MESSAGE = 16 * 1024 * 1024;
 const MAX_EARLY_BYTES = 64 * 1024;
 const MAX_EARLY_FRAMES = 16;
+const MAX_ROOM_UPLOADS = 64;
+const MAX_ENDPOINT_UPLOADS = 8;
 const openSocket = s => s.http ? !s.http.closed : s.ws.readyState === WebSocket.OPEN;
 const empty = () => new Response(null, { status: 204 });
 
@@ -19,7 +21,8 @@ export class RelayRoom extends DurableObject {
     this.sockets = new Map();
     this.http = new Map();
     this.httpBudget = new HttpBudget();
-    this.opening = new Map();
+    this.uploads = new Map();
+    this.uploadCount = 0;
     this.httpDeadline = Infinity;
     this.reading = 0;
     this.seq = 0;
@@ -32,6 +35,11 @@ export class RelayRoom extends DurableObject {
     for (const { meta } of this.sockets.values()) {
       if (meta.peer && !this.sockets.has(meta.peer)) this.disconnect(meta, 1011, 'peer lost');
     }
+  }
+
+  ready() {
+    this.ctx.storage.kv.get('/diag/ready');
+    return 'rooms';
   }
 
   // 仅供目录 DO 调用，兼容仅占用房间、未登记设备信息的被控端。
@@ -102,7 +110,7 @@ export class RelayRoom extends DurableObject {
 
   removeHttp(key, http) {
     if (this.http.get(key)?.http !== http) return;
-    this.opening.delete(key);
+    this.uploads.delete(key);
     this.http.delete(key);
     http.dispose();
     if (!this.http.size) {
@@ -143,23 +151,23 @@ export class RelayRoom extends DurableObject {
     const ack = BigInt(q.get('ack') || 0);
     const initial = this.http.get(key);
     if (op === '/close') {
-      this.opening.delete(key);
+      this.uploads.delete(key);
       if (initial && !initial.http.closed) this.disconnect(initial.meta);
       if (initial) this.removeHttp(key, initial.http);
       return empty();
     }
     let reserved = 0;
     let creating;
-    // 多个首批上传可并发；若读请求体期间先关闭再重连，旧批次不能注入新端点。
-    let opening;
-    if (!initial && op === '/up') {
-      opening = this.opening.get(key);
-      if (!opening) {
-        if (this.opening.size >= MAX_SOCKETS) return failure(429, 'too many pending tunnels');
-        opening = { readers: 0 };
-        this.opening.set(key, opening);
+    // 首字节未到也计入并发。关闭时移除分组，防止旧批次注入重连后的端点。
+    let group;
+    if (op === '/up') {
+      group = this.uploads.get(key) ?? { readers: 0 };
+      if (this.uploadCount >= MAX_ROOM_UPLOADS || group.readers >= MAX_ENDPOINT_UPLOADS) {
+        return failure(429, 'too many concurrent uploads');
       }
-      opening.readers++;
+      this.uploads.set(key, group);
+      group.readers++;
+      this.uploadCount++;
     }
     try {
       // 并发 POST 共享 16 MiB 读入预算，不能仅对每个请求单独设上限。
@@ -169,10 +177,10 @@ export class RelayRoom extends DurableObject {
         }
         reserved += bytes;
         this.reading += bytes;
-      }) : null;
+      }, request.signal) : null;
       if (request.signal?.aborted) return failure(499, 'request cancelled');
       let socket = this.http.get(key);
-      if ((initial && initial !== socket) || (opening && opening !== this.opening.get(key))) {
+      if ((initial && initial !== socket) || (group && group !== this.uploads.get(key))) {
         return failure(410, 'tunnel replaced');
       }
       // 已配对的高频上传不扫描其他等待者；仅新配对或当前端点到期时检查。
@@ -186,7 +194,7 @@ export class RelayRoom extends DurableObject {
       const http = socket?.http ?? creating;
       if (ack > http.seq) return failure(400, 'ack beyond last frame');
       const frames = batch ? http.uplink.push(BigInt(q.get('seq') || 0), batch) : [];
-      http.ack(ack);
+      if (op === '/up') http.ack(ack);
       if (!socket) {
         socket = this.attach({ http }, lane, role);
         if (socket instanceof Response) return socket;
@@ -215,8 +223,9 @@ export class RelayRoom extends DurableObject {
       }
       return failure(err.status, err.message);
     } finally {
-      if (opening && --opening.readers === 0 && opening === this.opening.get(key)) {
-        this.opening.delete(key);
+      if (group) {
+        this.uploadCount--;
+        if (--group.readers === 0 && group === this.uploads.get(key)) this.uploads.delete(key);
       }
       creating?.dispose();
       this.reading -= reserved;
@@ -265,8 +274,12 @@ export class RelayRoom extends DurableObject {
       (peer.http || peer.ws).send(data);
       return true;
     } catch (err) {
-      if (err.status === 413) this.disconnect(meta, 1009, err.message);
-      else this.disconnect(meta, 1011, 'relay send failed');
+      if (err.status === 413) {
+        this.disconnect(meta, 1009, err.message);
+        if (socket.http) throw err;
+      } else {
+        this.disconnect(meta, 1011, 'relay send failed');
+      }
     }
   }
 

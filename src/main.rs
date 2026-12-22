@@ -10,7 +10,7 @@ use kuku_relay::{
     build_relay_quick_import_code, build_router, detect_primary_local_ip, enroll_contributed_node,
     evaluate_startup_pending_update, generate_access_key, generate_ed25519_keypair,
     load_contributed_credentials, relay_build_version, save_contributed_credentials,
-    serve_dual_mode_listener, spawn_contributed_cloud_workers, spawn_udp_relay,
+    ListenerOptions, serve_relay_listener, spawn_contributed_cloud_workers, spawn_udp_relay,
     validate_access_key,
 };
 
@@ -38,6 +38,38 @@ fn parse_bool_token(raw: &str) -> Option<bool> {
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+fn listener_settings(
+    args: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(ListenerOptions, std::time::Duration, usize), String> {
+    let number = |flag: &str, variable: &str, default: usize, max: usize| {
+        let raw = if has_flag(args, flag) {
+            Some(cli_flag(args, flag).ok_or_else(|| format!("missing {flag} value"))?.to_owned())
+        } else {
+            env(variable)
+        };
+        match raw {
+            Some(s) => s.parse::<usize>().ok().filter(|n| *n <= max)
+                .ok_or_else(|| format!("{flag} or {variable} must be in 0..={max}")),
+            None => Ok(default),
+        }
+    };
+    let tls_only = has_flag(args, "--tls-only") || match env("RELAY_TLS_ONLY") {
+        Some(value) => parse_bool_token(&value).ok_or("invalid RELAY_TLS_ONLY boolean")?,
+        None => false,
+    };
+    let max_connections = number(
+        "--max-connections", "RELAY_MAX_CONNECTIONS", 0, tokio::sync::Semaphore::MAX_PERMITS,
+    )?;
+    let max_sessions = number("--max-sessions", "RELAY_MAX_SESSIONS", 0, usize::MAX)?;
+    let seconds = number("--shutdown-grace", "RELAY_SHUTDOWN_GRACE", 8, 600)?;
+    Ok((
+        ListenerOptions { tls_only, max_connections },
+        std::time::Duration::from_secs(seconds as u64),
+        max_sessions,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,6 +471,9 @@ async fn main() {
                --public-ip <HOST>       Public IP or domain displayed in connection summary (or RELAY_PUBLIC_IP)\n  \
                --pubkey <HEX>           Optional 64-hex Ed25519 public key fingerprint (or KUKU_RELAY_PUBKEY)\n  \
                --max-sessions <N>       Optional concurrent session ceiling (0 = unlimited, default: 0)\n  \
+               --max-connections <N>    Maximum live TCP sockets including upgraded WS (default: 0 = unlimited)\n  \
+               --shutdown-grace <SECS>  Wait for active sessions on shutdown (0..600, default: 8)\n  \
+               --tls-only               Require TLS on every TCP connection, including probes\n  \
                --max-session-kbps <K>   Optional per-session bandwidth cap in kbps (0 = unlimited; or RELAY_MAX_SESSION_KBPS)\n  \
                --max-bandwidth-mbps <M> Optional bandwidth hint in Mbps (derives session cap if --max-session-kbps unset; or RELAY_MAX_BANDWIDTH_MBPS)\n  \
                --tls-cert-dir <DIR>     Optional TLS certificate directory for single-port WSS + HTTPS mode with 30s auto hot-reload (or RELAY_TLS_CERT_DIR)\n  \
@@ -469,6 +504,11 @@ async fn main() {
         eprintln!("FATAL: unauthenticated mode is disabled. Please configure an Access Key (>= 8 chars).");
         std::process::exit(1);
     }
+
+    let (options, grace, max_sessions) = listener_settings(&args, non_empty_env).unwrap_or_else(|e| {
+        eprintln!("FATAL: {e}");
+        std::process::exit(1);
+    });
 
     #[cfg(target_os = "linux")]
     if has_flag(&args, "--tune-system") {
@@ -577,12 +617,6 @@ async fn main() {
         .map(str::to_owned)
         .or_else(|| non_empty_env("KUKU_RELAY_PUBKEY"))
         .or_else(|| non_empty_env("SELF_HOSTED_PUBKEY_HEX"));
-
-    let max_sessions = cli_flag(&args, "--max-sessions")
-        .map(str::to_owned)
-        .or_else(|| non_empty_env("RELAY_MAX_SESSIONS"))
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
 
     let max_bandwidth_mbps_cli = cli_flag(&args, "--max-bandwidth-mbps")
         .map(str::to_owned)
@@ -767,6 +801,10 @@ async fn main() {
             });
         }
     }
+    if options.tls_only && !state.is_tls_enabled() {
+        eprintln!("FATAL: --tls-only requires a TLS certificate and private key");
+        std::process::exit(1);
+    }
     // 先启动 UDP 再上报，避免第一次心跳宣告错误能力。
     let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
     let udp_handle = match bind_tuned_udp_socket(local_addr) {
@@ -810,9 +848,13 @@ async fn main() {
     }
 
     let exit_state = std::sync::Arc::clone(&state);
-    serve_dual_mode_listener(listener, state, app, async move {
+    serve_relay_listener(listener, state, app, options, async move {
         tokio::select! {
-            _ = shutdown_signal() => {}
+            _ = shutdown_signal() => {
+                if !exit_state.drain_sessions(grace).await {
+                    eprintln!("WARN: shutdown grace period elapsed; closing remaining sessions");
+                }
+            }
             _ = exit_state.wait_for_update_exit() => {
                 eprintln!("kuku-relay exiting cleanly (code 0) to activate staged update...");
             }
@@ -822,7 +864,7 @@ async fn main() {
     .await
     .expect("kuku-relay server error");
     if let Some(uh) = udp_handle {
-        uh.abort();
+        let _ = uh.await;
     }
     if let Some(th) = tls_watcher_handle {
         th.abort();
@@ -836,6 +878,21 @@ mod tests {
 
     fn vec_args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn listener_settings_reject_invalid_limits_and_preserve_legacy_defaults() {
+        let (opts, grace, sessions) = listener_settings(&[], |_| None).unwrap();
+        assert!(!opts.tls_only);
+        assert_eq!((opts.max_connections, grace.as_secs(), sessions), (0, 8, 0));
+        for args in [&["--max-sessions", "-1"], &["--shutdown-grace", "601"], &["--max-connections", "a"]] {
+            assert!(listener_settings(&vec_args(args), |_| None).is_err());
+        }
+        assert!(listener_settings(&[], |k| (k == "RELAY_TLS_ONLY").then(|| "typo".to_owned())).is_err());
+        let args = vec_args(&["--tls-only", "--max-connections", "8", "--shutdown-grace", "0"]);
+        let (opts, grace, _) = listener_settings(&args, |_| None).unwrap();
+        assert!(opts.tls_only && grace.is_zero());
+        assert_eq!(opts.max_connections, 8);
     }
 
     #[test]

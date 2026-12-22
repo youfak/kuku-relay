@@ -35,10 +35,22 @@ function validLocalKey(read) {
   }
 }
 
+// 模板克隆只有 Worker 目录，不假定其父目录一定包含 Rust 仓库。
+function localVersion() {
+  try {
+    return readFileSync(new URL('../VERSION', import.meta.url), 'utf8').trim();
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return '';
+  }
+}
+
 export function deploy(args, {
   run = wrangler,
   readKey = () => readFileSync(new URL(keyFile, import.meta.url), 'utf8'),
   ciName = process.env.WRANGLER_CI_OVERRIDE_NAME || '',
+  version: relayVersion = localVersion(),
+  revision = process.env.WORKERS_CI_COMMIT_SHA || process.env.GITHUB_SHA || '',
 } = {}) {
   let opts;
   try {
@@ -59,6 +71,10 @@ export function deploy(args, {
   }
   const target = name ? ['--name', name] : [];
   const command = ['deploy', '--keep-vars', ...target];
+  // --keep-vars 会保留上次部署的值；缺少构建信息时明确重置，避免误报旧版本。
+  const release = /^\d{1,8}(?:\.\d{1,8}){2,3}$/.test(relayVersion) ? relayVersion : 'unknown';
+  const commit = /^[a-f0-9]{40}$/i.test(revision) ? revision.slice(0, 12) : 'unknown';
+  command.push('--var', 'KUKU_RELAY_VERSION:' + release, '--var', 'KUKU_RELAY_REVISION:' + commit);
   if (opts['dry-run']) command.push('--dry-run');
   if (opts.outdir) command.push('--outdir', opts.outdir);
   if (opts['local-key']) {

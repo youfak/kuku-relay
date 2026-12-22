@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import test from 'node:test';
 import { headers, start } from './fixture.js';
-import { HttpBudget, HttpTunnel } from '../src/tunnel.js';
+import { HttpBudget, HttpTunnel, readBatch } from '../src/tunnel.js';
 
 // 独立按 Rust append_wire_frame 构造期望字节，避免与 Worker 编解码共享错误。
 function frame(kind, seq = 0, payload = []) {
@@ -22,6 +22,113 @@ const data = Uint8Array.of(0x7f, 0, 0xff);
 const first = frame(1, 1, hello);
 const second = frame(1, 2, data);
 const both = Uint8Array.of(...first, ...second);
+
+test('上行读取超时、取消与背压均停止读取，不等待慢取消钩子', { timeout: 1500 }, async () => {
+  for (const status of [408, 499, 429]) {
+    const abort = new AbortController();
+    let cancelled = false;
+    const body = new ReadableStream({
+      start(controller) { controller.enqueue(first.slice(0, 1)); },
+      cancel() {
+        cancelled = true;
+        return new Promise(() => {});
+      },
+    });
+    const batch = readBatch(body, () => {
+      if (status === 429) throw Object.assign(new Error('full'), { status });
+      if (status === 499) abort.abort();
+    }, abort.signal, 30);
+    await assert.rejects(batch, { status });
+    assert.equal(cancelled, true);
+    assert.equal(body.locked, false);
+  }
+});
+
+test('上行支持单字节分片，读取中断不交付已读的部分批次', async () => {
+  let reserved = 0;
+  const body = new ReadableStream({
+    start(controller) {
+      for (const byte of both) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    },
+  });
+  assert.deepEqual(await readBatch(body, n => { reserved += n; }), [hello.buffer, data.buffer]);
+  assert.equal(reserved, both.length);
+  const broken = new ReadableStream({
+    start(controller) { controller.enqueue(first); },
+    pull(controller) { controller.error(new Error('request body interrupted')); },
+  });
+  await assert.rejects(readBatch(broken, () => {}), { status: 400 });
+  assert.equal(broken.locked, false);
+});
+
+async function checkExpired(response) {
+  assert.equal(response.status, 410);
+  assert.deepEqual(await response.json(), { error: 'replay_window_expired' });
+}
+
+test('流式裁剪不同于 ACK：断流后拒绝缺帧重放，过期重连不抢占正常流', async () => {
+  const http = new HttpTunnel(() => {});
+  const payload = new ArrayBuffer(1024 * 1024);
+  for (let i = 0; i < 3; i++) http.send(payload);
+  const reader = http.down(0n).body.getReader();
+  await readBytes(reader, keepalive);
+  for (let i = 1; i <= 3; i++) {
+    const { value } = await reader.read();
+    assert.equal(new DataView(value.buffer).getBigUint64(1, true), BigInt(i));
+  }
+  await checkExpired(http.down(0n));
+  http.send(data.buffer);
+  await readBytes(reader, frame(1, 4, data));
+  await reader.cancel();
+
+  const poll = (ack, params = '') => http.poll(new URLSearchParams('wait_ms=0&' + params), ack);
+  await checkExpired(await poll(0n));
+  await checkExpired(await poll(1n, 'claim=1'));
+  const resumed = await poll(2n, 'claim=1');
+  assert.equal(new DataView(await resumed.arrayBuffer()).getBigUint64(1, true), 3n);
+  http.ack(3n);
+  http.ack(1n);
+  assert.deepEqual(new Uint8Array(await (await poll(0n, 'rewind=1')).arrayBuffer()), frame(1, 4, data));
+});
+
+test('领取进度能跨过裁剪线，但过期的 rewind 不得破坏并发领取', async () => {
+  const http = new HttpTunnel(() => {});
+  const q = new URLSearchParams('claim=1&wait_ms=0');
+  const payload = new ArrayBuffer(2 * 1024 * 1024);
+  http.send(payload);
+  assert.equal((await http.poll(q, 0n)).status, 200);
+  const reader = http.down(0n).body.getReader();
+  await readBytes(reader, keepalive);
+  await reader.read();
+  await reader.cancel();
+  await checkExpired(await http.poll(new URLSearchParams('claim=1&rewind=1'), 0n));
+  http.send(data.buffer);
+  assert.deepEqual(new Uint8Array(await (await http.poll(q, 0n)).arrayBuffer()), second);
+});
+
+test('挂起的轮询被唤醒时再次检查裁剪线', async () => {
+  const http = new HttpTunnel(() => {});
+  const reader = http.down(0n).body.getReader();
+  await readBytes(reader, keepalive);
+  const streaming = reader.read();
+  const waiting = http.poll(new URLSearchParams('wait_ms=1000'), 0n);
+  http.send(new ArrayBuffer(2 * 1024 * 1024));
+  http.send(data.buffer);
+  await streaming;
+  await checkExpired(await waiting);
+  await reader.cancel();
+});
+
+test('已发送响应头的下行在未读帧被释放时显式报错，不以成功 EOF 掩盖丢帧', async () => {
+  const http = new HttpTunnel(() => {});
+  const reader = http.down(0n).body.getReader();
+  await readBytes(reader, keepalive);
+  const waiting = reader.read();
+  http.send(data.buffer);
+  http.dispose();
+  await assert.rejects(waiting, /replay_window_expired/);
+});
 
 test('房间共享下行/乱序预算；补洞、ACK、关闭和重复释放正确归还额度', () => {
   const budget = new HttpBudget(first.length + data.length, 2);
@@ -186,6 +293,36 @@ test('KRP-HTTP v1 隧道', { timeout: 18_000 }, async t => {
     assert.equal((await resumed.read()).done, true);
   });
 
+  await t.test('流式断线后轮询和重连均报告过期，边界 ACK 可继续读取', limit, async () => {
+    const host = tunnel(mf, 'expired');
+    const controller = tunnel(mf, 'expired', 'controller');
+    const reader = (await host.request('down')).body.getReader();
+    await readBytes(reader, keepalive);
+    const payload = new Uint8Array(2 * 1024 * 1024);
+    payload[0] = 0x7f;
+    const large = frame(1, 1, payload);
+    await controller.up(large);
+    await readBytes(reader, large);
+    await reader.cancel();
+    await controller.up(first);
+    await checkExpired(await host.request('poll', { wait_ms: 0 }));
+    await checkExpired(await host.request('down'));
+    assert.deepEqual(await host.poll({ ack: 1 }), frame(1, 2, hello));
+    await host.close();
+  });
+
+  await t.test('HTTP 下行缓冲区满时上行收到原始 413，不误报隧道已关闭', limit, async () => {
+    const host = tunnel(mf, 'buffer-full');
+    const controller = tunnel(mf, 'buffer-full', 'controller');
+    await host.poll();
+    await controller.up(Buffer.concat(Array(4096).fill(frame(1))));
+    const response = await controller.request('up', {}, first);
+    assert.equal(response.status, 413);
+    assert.deepEqual(await response.json(), { error: 'downlink full' });
+    await host.close();
+    await controller.close();
+  });
+
   await t.test('HTTP 与 WS 混合配对，双向透传并拒绝明文', limit, async () => {
     const host = tunnel(mf, 'mixed');
     const res = await mf.dispatchFetch('https://relay.test/v1/relay/mixed?role=controller', {
@@ -280,6 +417,34 @@ test('KRP-HTTP v1 隧道', { timeout: 18_000 }, async t => {
     const stale = await pending;
     assert.equal(stale.status, 410, await stale.text());
     assert.deepEqual(await controller.poll(), frame(1, 1, data));
+    await host.close();
+  });
+
+  await t.test('同端点最多 8 路上行读取，慢请求不阻塞对端，结束后释放名额', limit, async () => {
+    const host = tunnel(mf, 'slow-upload');
+    const controller = tunnel(mf, 'slow-upload', 'controller');
+    await host.poll();
+    const writers = [];
+    const uploads = Array.from({ length: 8 }, () => host.request('up', {}, new ReadableStream({
+      start(writer) {
+        writers.push(writer);
+        writer.enqueue(keepalive.slice(0, 1));
+      },
+    })));
+    await new Promise(resolve => setTimeout(resolve, 200));
+    try {
+      await host.up(keepalive, {}, 429);
+      await controller.up(first);
+      assert.deepEqual(await host.poll(), first);
+    } finally {
+      for (const writer of writers) {
+        writer.enqueue(keepalive.slice(1));
+        writer.close();
+      }
+    }
+    for (const response of await Promise.all(uploads)) assert.equal(response.status, 204);
+    await host.up(first);
+    assert.deepEqual(await controller.poll(), first);
     await host.close();
   });
 

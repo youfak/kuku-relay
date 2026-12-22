@@ -3,10 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
@@ -18,9 +17,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_core::Stream;
 use serde::Deserialize;
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore};
 
 use crate::{
     JtiConsumeError, RelayEndpoint, RelayState, SESSION_SHARDS, constant_time_eq, extract_peer_ip,
@@ -57,6 +55,7 @@ const MAX_INBOUND_FRAMES: usize = MAX_REORDER_PENDING_FRAMES + MAX_UPLINK_BATCH_
 const STREAM_ROTATE_AFTER: Duration = Duration::from_secs(75);
 const STREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
 const IDLE_TUNNEL_TIMEOUT_MS: u64 = 40_000;
+const REPLAY_WINDOW_EXPIRED: &str = "replay_window_expired";
 
 struct DownlinkQueueState {
     next_seq: u64,
@@ -64,8 +63,77 @@ struct DownlinkQueueState {
     frames: VecDeque<(u64, u8, Bytes)>,
     peer_closed: bool,
     active_stream_epoch: u64,
-    max_stream_flushed_seq: u64,
+    stream_cursor_seq: u64,
+    acked_seq: u64,
     poll_cursor_seq: u64,
+}
+
+impl DownlinkQueueState {
+    fn trim(&mut self, through: u64, keep_bytes: usize, keep_frames: usize) {
+        while let Some(&(seq, _, _)) = self.frames.front() {
+            if seq > through
+                || (self.buffered_bytes <= keep_bytes && self.frames.len() <= keep_frames)
+            {
+                break;
+            }
+            let (_, _, payload) = self.frames.pop_front().unwrap();
+            self.buffered_bytes -= payload.len();
+        }
+    }
+
+    fn trim_streamed_tail(&mut self) {
+        self.trim(
+            self.stream_cursor_seq,
+            MAX_STREAM_REPLAY_TAIL_BYTES,
+            MAX_STREAM_REPLAY_TAIL_FRAMES,
+        );
+    }
+
+    fn ack(&mut self, seq: u64) {
+        if seq > self.acked_seq {
+            self.acked_seq = seq;
+            self.poll_cursor_seq = self.poll_cursor_seq.max(seq);
+            self.stream_cursor_seq = self.stream_cursor_seq.max(seq);
+            // ACK 只释放已确认前缀，不能顺带裁剪本次刚通过校验的重放区。
+            self.trim(seq, 0, 0);
+        }
+    }
+
+    fn replay_cursor(&self, requested: u64) -> Result<u64, &'static str> {
+        // 只删除连续前缀，队列为空时也能还原裁剪边界；迟到的 ACK 不回退。
+        let trimmed = self.next_seq - 1 - self.frames.len() as u64;
+        let cursor = requested.max(self.acked_seq);
+        if cursor < trimmed {
+            return Err(REPLAY_WINDOW_EXPIRED);
+        }
+        Ok(cursor)
+    }
+
+    fn chunk(&self, cursor: &mut u64, max_bytes: usize) -> (Option<Bytes>, bool) {
+        let mut buf = Vec::new();
+        for (seq, kind, payload) in &self.frames {
+            if *seq <= *cursor {
+                continue;
+            }
+            let frame_wire_len = FRAME_HEADER_LEN + payload.len();
+            if !buf.is_empty() && buf.len() + frame_wire_len > max_bytes {
+                break;
+            }
+            append_wire_frame(&mut buf, *kind, *seq, payload);
+            *cursor = *seq;
+            if buf.len() >= max_bytes {
+                break;
+            }
+        }
+        // 客户端硬上限为 8 MiB + 一个帧头，最大帧与 EOF 必须分开。
+        let eof = self.peer_closed
+            && *cursor >= self.next_seq - 1
+            && buf.len() <= MAX_DOWNLINK_FRAME_BYTES;
+        if eof {
+            append_wire_frame(&mut buf, KIND_EOF, 0, &[]);
+        }
+        ((!buf.is_empty()).then(|| Bytes::from(buf)), eof)
+    }
 }
 
 struct UplinkReorderState {
@@ -130,7 +198,8 @@ impl HttpRelayTunnelHub {
                 frames: VecDeque::with_capacity(64),
                 peer_closed: false,
                 active_stream_epoch: 0,
-                max_stream_flushed_seq: 0,
+                stream_cursor_seq: 0,
+                acked_seq: 0,
                 poll_cursor_seq: 0,
             }),
             down_notify: Notify::new(),
@@ -206,8 +275,9 @@ impl HttpRelayTunnelHub {
             if g.peer_closed {
                 return Err(());
             }
-            Self::trim_streamed_replay_tail_locked(&mut g);
-            if payload.len() > MAX_DOWNLINK_FRAME_BYTES
+            g.trim_streamed_tail();
+            if g.next_seq == u64::MAX
+                || payload.len() > MAX_DOWNLINK_FRAME_BYTES
                 || g.buffered_bytes.saturating_add(payload.len()) > MAX_UNACKED_DOWNLINK_BYTES
                 || g.frames.len() >= MAX_UNACKED_DOWNLINK_FRAMES
             {
@@ -219,7 +289,7 @@ impl HttpRelayTunnelHub {
                 return Err(());
             }
             let seq = g.next_seq;
-            g.next_seq = g.next_seq.saturating_add(1);
+            g.next_seq += 1;
             g.buffered_bytes = g.buffered_bytes.saturating_add(payload.len());
             g.frames.push_back((seq, kind, payload));
         }
@@ -227,105 +297,42 @@ impl HttpRelayTunnelHub {
         Ok(())
     }
 
-    fn trim_streamed_replay_tail_locked(g: &mut DownlinkQueueState) {
-        while g.buffered_bytes > MAX_STREAM_REPLAY_TAIL_BYTES
-            || g.frames.len() > MAX_STREAM_REPLAY_TAIL_FRAMES
-        {
-            let Some(&(seq, _, _)) = g.frames.front() else {
-                break;
-            };
-            if seq <= g.max_stream_flushed_seq {
-                if let Some((_, _, payload)) = g.frames.pop_front() {
-                    g.buffered_bytes = g.buffered_bytes.saturating_sub(payload.len());
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub(crate) fn mark_stream_flushed(&self, flushed_seq: u64) {
-        if flushed_seq == 0 {
-            return;
-        }
-        if let Ok(mut g) = self.down_state.lock() {
-            if flushed_seq > g.max_stream_flushed_seq {
-                g.max_stream_flushed_seq = flushed_seq;
-            }
-            Self::trim_streamed_replay_tail_locked(&mut g);
-        }
-    }
-
     fn valid_ack(&self, seq: u64) -> bool {
         seq == 0 || self.down_state.lock().is_ok_and(|g| seq < g.next_seq)
     }
 
     fn ack_downlink(&self, ack_seq: u64) {
-        if ack_seq == 0 {
-            return;
-        }
-        if let Ok(mut g) = self.down_state.lock() {
-            if ack_seq > g.max_stream_flushed_seq {
-                g.max_stream_flushed_seq = ack_seq;
-            }
-            if ack_seq > g.poll_cursor_seq {
-                g.poll_cursor_seq = ack_seq;
-            }
-            while let Some((seq, _, _)) = g.frames.front() {
-                if *seq <= ack_seq {
-                    if let Some((_, _, payload)) = g.frames.pop_front() {
-                        g.buffered_bytes = g.buffered_bytes.saturating_sub(payload.len());
-                    }
-                } else {
-                    break;
-                }
-            }
+        if ack_seq != 0
+            && let Ok(mut g) = self.down_state.lock()
+        {
+            g.ack(ack_seq);
         }
     }
 
-    pub(crate) fn rewind_poll_cursor(&self, ack_seq: u64) {
-        if let Ok(mut g) = self.down_state.lock() {
-            g.poll_cursor_seq = ack_seq;
-        }
-        self.down_notify.notify_waiters();
-    }
-
-    fn claim_poll_downlink_chunk(&self, ack_seq: u64, max_bytes: usize) -> (Option<Bytes>, bool) {
-        let Ok(mut g) = self.down_state.lock() else {
-            return (Some(encode_control_frame(KIND_EOF)), true);
-        };
-        let mut cursor = g.poll_cursor_seq.max(ack_seq);
-        let mut buf = Vec::new();
-        for (seq, kind, payload) in &g.frames {
-            if *seq <= cursor {
-                continue;
-            }
-            let frame_wire_len = FRAME_HEADER_LEN + payload.len();
-            if !buf.is_empty() && buf.len() + frame_wire_len > max_bytes {
-                break;
-            }
-            if buf.is_empty() {
-                buf.reserve(frame_wire_len.min(max_bytes));
-            }
-            append_wire_frame(&mut buf, *kind, *seq, payload);
-            cursor = *seq;
-            if buf.len() >= max_bytes {
-                break;
-            }
-        }
-        g.poll_cursor_seq = cursor;
-
-        let latest_seq = g.next_seq.saturating_sub(1);
-        // 轮询响应硬上限为 8 MiB + 一个帧头，最大帧与 EOF 必须分开。
-        if g.peer_closed && cursor >= latest_seq && buf.len() <= MAX_DOWNLINK_FRAME_BYTES {
-            append_wire_frame(&mut buf, KIND_EOF, 0, &[]);
-            return (Some(Bytes::from(buf)), true);
-        }
-        if buf.is_empty() {
-            (None, false)
+    fn poll_downlink_chunk(
+        &self,
+        ack: u64,
+        claim: bool,
+        rewind: bool,
+    ) -> Result<(Option<Bytes>, bool), &'static str> {
+        let mut g = self.down_state.lock().map_err(|_| "relay session closed")?;
+        // 等待期间其他请求可能推进 ACK、抢占或裁剪；必须与本次取帧原子检查。
+        let requested = if claim && !rewind {
+            ack.max(g.poll_cursor_seq)
         } else {
-            (Some(Bytes::from(buf)), false)
+            ack
+        };
+        let mut cursor = g.replay_cursor(requested)?;
+        g.ack(ack);
+        if rewind {
+            g.poll_cursor_seq = cursor;
+            self.down_notify.notify_waiters();
         }
+        let result = g.chunk(&mut cursor, MAX_POLL_RESPONSE_BYTES);
+        if claim {
+            g.poll_cursor_seq = cursor;
+        }
+        Ok(result)
     }
 
     pub(crate) fn mark_peer_closed(&self) {
@@ -341,62 +348,23 @@ impl HttpRelayTunnelHub {
         self.mark_peer_closed();
     }
 
-    fn claim_stream_epoch(&self) -> u64 {
-        let ep = if let Ok(mut g) = self.down_state.lock() {
-            g.active_stream_epoch = g.active_stream_epoch.wrapping_add(1).max(1);
-            g.active_stream_epoch
-        } else {
-            1
-        };
+    fn open_downlink(self: &Arc<Self>, ack: u64) -> Result<DownlinkStream, &'static str> {
+        let mut g = self.down_state.lock().map_err(|_| "relay session closed")?;
+        // 校验成功后才替换流。旧流的发送进度不能用于裁剪新流尚未重放的帧。
+        let cursor = g.replay_cursor(ack)?;
+        g.ack(ack);
+        g.active_stream_epoch = g.active_stream_epoch.wrapping_add(1);
+        g.stream_cursor_seq = cursor;
+        let epoch = g.active_stream_epoch;
+        drop(g);
         self.down_notify.notify_waiters();
-        ep
-    }
-
-    fn drain_downlink_chunk(
-        &self,
-        cursor_seq: &mut u64,
-        epoch_opt: Option<u64>,
-        max_bytes: usize,
-    ) -> (Option<Bytes>, bool, bool) {
-        let Ok(g) = self.down_state.lock() else {
-            return (Some(encode_control_frame(KIND_EOF)), true, false);
-        };
-        if let Some(my_ep) = epoch_opt
-            && g.active_stream_epoch != my_ep
-        {
-            return (None, true, true);
-        }
-
-        let mut buf = Vec::new();
-        for (seq, kind, payload) in &g.frames {
-            if *seq <= *cursor_seq {
-                continue;
-            }
-            let frame_wire_len = FRAME_HEADER_LEN + payload.len();
-            if !buf.is_empty() && buf.len() + frame_wire_len > max_bytes {
-                break;
-            }
-            if buf.is_empty() {
-                buf.reserve(frame_wire_len.min(max_bytes));
-            }
-            append_wire_frame(&mut buf, *kind, *seq, payload);
-            *cursor_seq = *seq;
-            if buf.len() >= max_bytes {
-                break;
-            }
-        }
-
-        let latest_seq = g.next_seq.saturating_sub(1);
-        if g.peer_closed && *cursor_seq >= latest_seq && buf.len() <= MAX_DOWNLINK_FRAME_BYTES {
-            append_wire_frame(&mut buf, KIND_EOF, 0, &[]);
-            return (Some(Bytes::from(buf)), true, false);
-        }
-
-        if buf.is_empty() {
-            (None, false, false)
-        } else {
-            (Some(Bytes::from(buf)), false, false)
-        }
+        Ok(DownlinkStream {
+            hub: self.clone(),
+            epoch,
+            deadline: Instant::now() + STREAM_ROTATE_AFTER,
+            first: true,
+            done: false,
+        })
     }
 
     fn ingest_uplink_batch(
@@ -512,15 +480,55 @@ pub(crate) fn decode_uplink_frames(raw: &[u8]) -> Result<Vec<Message>, &'static 
     Ok(out)
 }
 
-struct MpscBodyStream {
-    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+// 仅在 HTTP 响应体被拉取时推进流游标，不为慢读连接预排整帧或留下后台发送任务。
+struct DownlinkStream {
+    hub: Arc<HttpRelayTunnelHub>,
+    epoch: u64,
+    deadline: Instant,
+    first: bool,
+    done: bool,
 }
 
-impl Stream for MpscBodyStream {
-    type Item = Result<Bytes, std::io::Error>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
+impl DownlinkStream {
+    async fn next_chunk(&mut self) -> Option<Bytes> {
+        let heartbeat = (Instant::now() + STREAM_KEEPALIVE_INTERVAL).min(self.deadline);
+        while !self.done && Instant::now() < self.deadline {
+            let notified = self.hub.down_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut g = self.hub.down_state.lock().ok()?;
+                if g.active_stream_epoch != self.epoch {
+                    return None;
+                }
+                if self.first {
+                    self.first = false;
+                    return Some(encode_control_frame(KIND_KEEPALIVE));
+                }
+                let mut cursor = g.stream_cursor_seq;
+                let (chunk, eof) = g.chunk(&mut cursor, MAX_COALESCE_CHUNK_BYTES);
+                if let Some(chunk) = chunk {
+                    g.stream_cursor_seq = cursor;
+                    g.trim_streamed_tail();
+                    self.done = eof;
+                    self.hub.touch_client_activity();
+                    return Some(chunk);
+                }
+            }
+            let now = Instant::now();
+            if now >= self.deadline {
+                return None;
+            }
+            if now >= heartbeat {
+                self.hub.touch_client_activity();
+                return Some(encode_control_frame(KIND_KEEPALIVE));
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(heartbeat - now) => {}
+            }
+        }
+        None
     }
 }
 
@@ -636,6 +644,12 @@ async fn get_or_attach_http_tunnel(
     }
     let (base_sid, substream_tag) = split_substream_sid(clean_sid);
     let is_substream = substream_tag.is_some();
+    if !is_substream && state.is_draining() {
+        return Err(boxed_json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "relay node is draining",
+        ));
+    }
     if is_substream && !state.has_registered_primary_session(base_sid) {
         return Err(boxed_json_err(
             StatusCode::FORBIDDEN,
@@ -646,12 +660,6 @@ async fn get_or_attach_http_tunnel(
     let (verified_peer_tok, max_bytes_grant, ticket_max_kbps) = if let Some(ref contrib) =
         state.config.contributed
     {
-        if state.draining.load(Ordering::Relaxed) && !is_substream {
-            return Err(boxed_json_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "relay node is draining",
-            ));
-        }
         let now = now_epoch_ms();
         match verify_contributed_hmac_ticket(provided, base_sid, role, &contrib.ticket_secret, now)
         {
@@ -715,17 +723,6 @@ async fn get_or_attach_http_tunnel(
         ));
     }
 
-    if is_substream {
-        if !state.try_register_substream(base_sid, clean_sid) {
-            return Err(boxed_json_err(
-                StatusCode::TOO_MANY_REQUESTS,
-                "maximum substream limit (32) exceeded for primary session",
-            ));
-        }
-    } else {
-        state.mark_primary_registered(base_sid);
-    }
-
     let mut tunnels = state.http_tunnel_shards[h_sidx].lock().await;
     if let Some(existing) = tunnels.get(&map_key) {
         if !existing.verify_token(provided) {
@@ -739,6 +736,24 @@ async fn get_or_attach_http_tunnel(
         }
         existing.touch_client_activity();
         return Ok(Arc::clone(existing));
+    }
+
+    if is_substream {
+        if !state.try_register_substream(base_sid, clean_sid) {
+            return Err(boxed_json_err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "maximum substream limit (32) exceeded for primary session",
+            ));
+        }
+    } else {
+        // 验证或等待分片锁时可能刚好进入排空，提交新会话前再检查。
+        if state.is_draining() {
+            return Err(boxed_json_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "relay node is draining",
+            ));
+        }
+        state.mark_primary_registered(base_sid);
     }
 
     let hub = Arc::new(HttpRelayTunnelHub::new(provided));
@@ -824,62 +839,15 @@ async fn api_http_relay_down_stream(
         Ok(h) => h,
         Err(resp) => return *resp,
     };
-    hub.ack_downlink(q.ack);
-    let my_epoch = hub.claim_stream_epoch();
-    let mut cursor_seq = q.ack;
-
-    // 限制慢读端在重放窗口之外额外持有的整帧副本。
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
-    tokio::spawn(async move {
-        let opened_at = Instant::now();
-        if tx
-            .send(Ok(encode_control_frame(KIND_KEEPALIVE)))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        loop {
-            let notified = hub.down_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            let (chunk_opt, end_now, _replaced) =
-                hub.drain_downlink_chunk(&mut cursor_seq, Some(my_epoch), MAX_COALESCE_CHUNK_BYTES);
-
-            if let Some(chunk) = chunk_opt {
-                hub.touch_client_activity();
-                if tx.send(Ok(chunk)).await.is_err() {
-                    break;
-                }
-                hub.mark_stream_flushed(cursor_seq);
-                if end_now {
-                    break;
-                }
-                continue;
-            }
-            if end_now || opened_at.elapsed() >= STREAM_ROTATE_AFTER {
-                break;
-            }
-
-            let remaining = STREAM_ROTATE_AFTER.saturating_sub(opened_at.elapsed());
-            let sleep_dur = STREAM_KEEPALIVE_INTERVAL.min(remaining);
-            tokio::select! {
-                _ = &mut notified => {}
-                _ = tokio::time::sleep(sleep_dur) => {
-                    if opened_at.elapsed() >= STREAM_ROTATE_AFTER {
-                        break;
-                    }
-                    hub.touch_client_activity();
-                    if tx.send(Ok(encode_control_frame(KIND_KEEPALIVE))).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
+    let reader = match hub.open_downlink(q.ack) {
+        Ok(reader) => reader,
+        Err(reason) => return json_err(StatusCode::GONE, reason),
+    };
+    let stream = futures_util::stream::unfold(reader, |mut reader| async move {
+        let chunk = reader.next_chunk().await?;
+        Some((Ok::<_, std::convert::Infallible>(chunk), reader))
     });
-
-    let mut resp = Response::new(Body::from_stream(MpscBodyStream { rx }));
+    let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     apply_unbuffered_binary_headers(&state, &mut resp);
     resp
@@ -900,11 +868,7 @@ async fn api_http_relay_poll(
     let Ok(_permit) = hub.polls.try_acquire() else {
         return json_err(StatusCode::TOO_MANY_REQUESTS, "too many concurrent polls");
     };
-    hub.ack_downlink(q.ack);
-    if q.rewind != 0 {
-        hub.rewind_poll_cursor(q.ack);
-    }
-    let mut cursor_seq = q.ack;
+    let mut rewind = q.rewind != 0;
     let max_wait = Duration::from_millis(q.wait_ms.unwrap_or(15_000).min(20_000));
     let deadline = Instant::now() + max_wait;
 
@@ -913,13 +877,11 @@ async fn api_http_relay_poll(
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let chunk_opt = if q.claim != 0 {
-            hub.claim_poll_downlink_chunk(q.ack, MAX_POLL_RESPONSE_BYTES)
-                .0
-        } else {
-            hub.drain_downlink_chunk(&mut cursor_seq, None, MAX_POLL_RESPONSE_BYTES)
-                .0
+        let chunk_opt = match hub.poll_downlink_chunk(q.ack, q.claim != 0, rewind) {
+            Ok((chunk, _)) => chunk,
+            Err(reason) => return json_err(StatusCode::GONE, reason),
         };
+        rewind = false;
         if let Some(chunk) = chunk_opt {
             hub.touch_client_activity();
             break chunk;
@@ -1083,6 +1045,126 @@ pub(crate) fn http_relay_routes() -> Router<Arc<RelayState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
+
+    fn host_query(ack: u64) -> HttpRelayQuery {
+        HttpRelayQuery {
+            role: "host".into(),
+            token: "test-session-token".into(),
+            ack,
+            seq: 0,
+            wait_ms: Some(0),
+            claim: 0,
+            rewind: 0,
+        }
+    }
+
+    async fn install_hub(state: &RelayState) -> Arc<HttpRelayTunnelHub> {
+        let hub = Arc::new(HttpRelayTunnelHub::new(&host_query(0).token));
+        let key = tunnel_map_key("sample", "host");
+        state.http_tunnel_shards[hash_shard(&key, SESSION_SHARDS)]
+            .lock()
+            .await
+            .insert(key, hub.clone());
+        hub
+    }
+
+    #[tokio::test]
+    async fn trimmed_stream_rejects_gaps_without_displacing_live_reader() {
+        let state = RelayState::new(crate::RelayConfig {
+            access_key: Some(host_query(0).token),
+            ..Default::default()
+        });
+        let hub = install_hub(&state).await;
+        let down = |ack| {
+            api_http_relay_down_stream(
+                State(state.clone()),
+                HeaderMap::new(),
+                None,
+                AxumPath("sample".into()),
+                Query(host_query(ack)),
+            )
+        };
+        let poll = |ack, claim, rewind| {
+            api_http_relay_poll(
+                State(state.clone()),
+                HeaderMap::new(),
+                None,
+                AxumPath("sample".into()),
+                Query(HttpRelayQuery {
+                    claim,
+                    rewind,
+                    ..host_query(ack)
+                }),
+            )
+        };
+        let up = |ack| {
+            api_http_relay_uplink(
+                State(state.clone()),
+                None,
+                AxumPath("sample".into()),
+                Query(host_query(ack)),
+                Request::new(Body::empty()),
+            )
+        };
+        // 第一个帧单独超过重放窗口；尚未拉取响应体时仍可正常重放。
+        hub.enqueue_downlink(
+            KIND_BINARY,
+            Bytes::from(vec![1; MAX_STREAM_REPLAY_TAIL_BYTES + 1]),
+        )
+        .unwrap();
+        let mut reader = down(0).await.into_body().into_data_stream();
+        assert_eq!(
+            reader.next().await.unwrap().unwrap(),
+            encode_control_frame(KIND_KEEPALIVE)
+        );
+        assert_eq!(poll(0, 1, 0).await.status(), StatusCode::OK);
+        assert_eq!(
+            &reader.next().await.unwrap().unwrap()[1..9],
+            &1u64.to_le_bytes()
+        );
+        for resp in [down(0).await, poll(0, 0, 0).await, poll(0, 1, 1).await] {
+            assert_eq!(resp.status(), StatusCode::GONE);
+            let body = resp
+                .into_body()
+                .into_data_stream()
+                .next()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(body.as_ref(), br#"{"error":"replay_window_expired"}"#);
+        }
+        assert_eq!(up(0).await.status(), StatusCode::NO_CONTENT);
+        hub.enqueue_downlink(KIND_BINARY, Bytes::from_static(b"second"))
+            .unwrap();
+        assert_eq!(
+            &reader.next().await.unwrap().unwrap()[1..9],
+            &2u64.to_le_bytes()
+        );
+        // 并发 claim 的有效游标已越过第一个帧；失败的 rewind 不应将其回退。
+        assert_eq!(poll(0, 1, 0).await.status(), StatusCode::OK);
+        assert_eq!(up(1).await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(up(0).await.status(), StatusCode::NO_CONTENT);
+        let replay = poll(0, 1, 1)
+            .await
+            .into_body()
+            .into_data_stream()
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&replay[1..9], &2u64.to_le_bytes());
+        let mut replacement = down(1).await.into_body().into_data_stream();
+        assert!(reader.next().await.is_none());
+        assert_eq!(
+            replacement.next().await.unwrap().unwrap(),
+            encode_control_frame(KIND_KEEPALIVE)
+        );
+        assert_eq!(
+            &replacement.next().await.unwrap().unwrap()[1..9],
+            &2u64.to_le_bytes()
+        );
+    }
 
     #[test]
     fn http_downlink_respects_native_wire_limit_and_never_truncates() {
@@ -1092,13 +1174,13 @@ mod tests {
         assert!(!hub.valid_ack(2));
         assert!(hub.valid_ack(1));
         hub.mark_peer_closed();
-        let (chunk, done) = hub.claim_poll_downlink_chunk(0, MAX_POLL_RESPONSE_BYTES);
+        let (chunk, done) = hub.poll_downlink_chunk(0, true, false).unwrap();
         assert!(!done);
         assert_eq!(
             chunk.unwrap().len(),
             MAX_DOWNLINK_FRAME_BYTES + FRAME_HEADER_LEN
         );
-        let (chunk, done) = hub.claim_poll_downlink_chunk(1, MAX_POLL_RESPONSE_BYTES);
+        let (chunk, done) = hub.poll_downlink_chunk(1, true, false).unwrap();
         assert!(done);
         assert_eq!(chunk.unwrap(), encode_control_frame(KIND_EOF));
 
@@ -1208,7 +1290,7 @@ mod tests {
             futures_util::poll!(&mut recv),
             Poll::Ready(Some(Message::Close(None)))
         );
-        let (chunk, finished) = hub.claim_poll_downlink_chunk(0, MAX_POLL_RESPONSE_BYTES);
+        let (chunk, finished) = hub.poll_downlink_chunk(0, true, false).unwrap();
         assert!(finished);
         let chunk = chunk.unwrap();
         assert_eq!(
@@ -1218,19 +1300,100 @@ mod tests {
         assert!(chunk.ends_with(&encode_control_frame(KIND_EOF)));
     }
 
-    #[test]
-    fn streamed_empty_frames_trim_only_flushed_replay_tail() {
-        let hub = HttpRelayTunnelHub::new("token");
-        for _ in 0..MAX_UNACKED_DOWNLINK_FRAMES {
+    #[tokio::test]
+    async fn streamed_empty_frames_trim_only_flushed_replay_tail() {
+        let hub = Arc::new(HttpRelayTunnelHub::new("token"));
+        let mut stream = hub.open_downlink(0).unwrap();
+        for _ in 0..=MAX_STREAM_REPLAY_TAIL_FRAMES {
             hub.enqueue_downlink(KIND_BINARY, Bytes::new()).unwrap();
         }
-        hub.mark_stream_flushed(1);
-        hub.enqueue_downlink(KIND_BINARY, Bytes::new()).unwrap();
-        let (chunk, done) = hub.claim_poll_downlink_chunk(0, MAX_POLL_RESPONSE_BYTES);
+        assert_eq!(
+            stream.next_chunk().await.unwrap(),
+            encode_control_frame(KIND_KEEPALIVE)
+        );
+        assert_eq!(
+            stream.next_chunk().await.unwrap().len(),
+            (MAX_STREAM_REPLAY_TAIL_FRAMES + 1) * FRAME_HEADER_LEN
+        );
+        assert_eq!(
+            hub.poll_downlink_chunk(0, true, false),
+            Err(REPLAY_WINDOW_EXPIRED)
+        );
+        let (chunk, done) = hub.poll_downlink_chunk(1, true, false).unwrap();
         assert!(!done);
         let chunk = chunk.unwrap();
-        assert_eq!(chunk.len(), FRAME_HEADER_LEN * MAX_UNACKED_DOWNLINK_FRAMES);
+        assert_eq!(
+            chunk.len(),
+            FRAME_HEADER_LEN * MAX_STREAM_REPLAY_TAIL_FRAMES
+        );
         assert_eq!(&chunk[1..9], &2u64.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn reconnect_pins_unread_tail_against_previous_stream_progress() {
+        let hub = Arc::new(HttpRelayTunnelHub::new("token"));
+        let mut first = hub.open_downlink(0).unwrap();
+        first.next_chunk().await.unwrap();
+        let frame = Bytes::from(vec![1; MAX_STREAM_REPLAY_TAIL_BYTES / 2]);
+        for _ in 0..2 {
+            hub.enqueue_downlink(KIND_BINARY, frame.clone()).unwrap();
+            first.next_chunk().await.unwrap();
+        }
+        hub.enqueue_downlink(
+            KIND_BINARY,
+            Bytes::from(vec![2; MAX_STREAM_REPLAY_TAIL_BYTES]),
+        )
+        .unwrap();
+        // 旧流已发送到 2，新流只确认到 1。新入队的帧不能挤掉尚未重放的 2。
+        let mut resumed = hub.open_downlink(1).unwrap();
+        hub.enqueue_downlink(KIND_BINARY, frame).unwrap();
+        assert!(first.next_chunk().await.is_none());
+        resumed.next_chunk().await.unwrap();
+        assert_eq!(
+            &resumed.next_chunk().await.unwrap()[1..9],
+            &2u64.to_le_bytes()
+        );
+        assert_eq!(
+            hub.poll_downlink_chunk(1, false, false),
+            Err(REPLAY_WINDOW_EXPIRED)
+        );
+        let (replay, _) = hub.poll_downlink_chunk(2, false, false).unwrap();
+        assert_eq!(&replay.unwrap()[1..9], &3u64.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn draining_rejects_new_primary_but_keeps_existing_http_tunnels() {
+        let contributed = serde_json::from_value(serde_json::json!({
+            "node_id": "test-node", "ticket_secret": "test-secret",
+            "authority_pubkey_hex": "", "cert_json": null,
+            "heartbeat_url": "", "heartbeat_token": ""
+        }))
+        .unwrap();
+        for contributed in [None, Some(contributed)] {
+            let q = host_query(0);
+            let state = RelayState::new(crate::RelayConfig {
+                access_key: Some(q.token.clone()),
+                contributed,
+                ..Default::default()
+            });
+            let original = install_hub(&state).await;
+            if state.config.contributed.is_some() {
+                state.draining.store(true, Ordering::Release);
+            } else {
+                assert!(state.drain_sessions(Duration::from_secs(1)).await);
+            }
+            let headers = HeaderMap::new();
+            let current = get_or_attach_http_tunnel(&state, &headers, None, "sample", &q)
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&original, &current));
+            let err = get_or_attach_http_tunnel(&state, &headers, None, "new-session", &q)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!state.has_registered_primary_session("new-session"));
+        }
     }
 
     #[test]

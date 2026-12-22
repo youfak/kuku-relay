@@ -7,15 +7,16 @@ export const headers = { 'x-kuku-relay-key': key };
 export const hibernate = (mf, className, name) =>
   mf.unsafeEvictDurableObject(config.name, className, { name, webSockets: 'hibernate' });
 
-export async function start(t, secret = key) {
+export async function start(t, secret = key, vars = {}) {
   const mf = new Miniflare(convertV4MiniflareOptions({
     log: new Log(LogLevel.ERROR),
     workers: [{
       name: config.name,
-      modules: [config.main, 'src/home.js', 'src/protocol.js', 'src/room.js', 'src/directory.js', 'src/tunnel.js', 'src/wire.js']
+      modules: [config.main, 'src/home.js', 'src/protocol.js', 'src/readiness.js',
+        'src/room.js', 'src/directory.js', 'src/tunnel.js', 'src/wire.js']
         .map(path => ({ type: 'ESModule', path })),
       compatibilityDate: config.compatibility_date,
-      bindings: { KUKU_RELAY_KEY: secret },
+      bindings: { ...config.vars, ...vars, KUKU_RELAY_KEY: secret },
       durableObjects: Object.fromEntries(config.durable_objects.bindings.map(
         ({ name, class_name }) => [name, { className: class_name, useSQLite: true }]
       )),

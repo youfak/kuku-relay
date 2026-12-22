@@ -813,7 +813,6 @@ dependencies = [
  "axum",
  "bytes",
  "ed25519-dalek",
- "futures-core",
  "futures-util",
  "hyper",
  "hyper-util",

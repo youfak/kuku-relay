@@ -178,6 +178,12 @@ export class Directory extends DurableObject {
   // 等待者仅在对应 HTTP 请求存活期间驻留内存，打洞令牌与即时应答不写入 KV 或附件。
   #pending = new Map();
 
+  ready() {
+    // 控制字符不属于合法的 device_id；仅读取，不遍历或清理业务记录。
+    this.ctx.storage.kv.get('\n/diag/ready');
+    return 'directory';
+  }
+
   #cancelPending(ws) {
     for (const pending of this.#pending.values()) {
       if (pending.ws === ws) pending.finish(null);
