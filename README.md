@@ -6,6 +6,10 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/youfak/kuku-relay/tree/main/cloudflare)
+
+**No VPS or CLI required.** Set and save `KUKU_RELAY_KEY` in the deployment form. Open your new `https://…workers.dev/` homepage and enter the same key to generate a private KuKu import code.
+
 Open-source, high-concurrency dual-channel relay and peer discovery server for **KuKu Remote** and **KuKuVM**.
 
 **No VPS?** See the [Cloudflare Workers + Durable Objects guide](./cloudflare/README.md) for private WSS and KRP-HTTP relaying, WebSocket hibernation, targeted lookup, UDP punch signaling and external STUN discovery. Free-tier quotas apply. Native UDP relay, same-port STUN and community mode require the native server described below.

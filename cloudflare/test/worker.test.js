@@ -4,10 +4,31 @@ import { start, headers } from './fixture.js';
 
 test('missing secret fails closed, including readiness', async t => {
   const mf = await start(t, '');
+  const page = await (await mf.dispatchFetch('https://relay.test/')).text();
+  assert.match(page, /id="setup"/);
+  assert.doesNotMatch(page, /type="password"/);
   for (const path of ['/healthz', '/v1/peers', '/v1/relay/r?role=host']) {
     const res = await mf.dispatchFetch('https://relay.test' + path, { headers });
     assert.equal(res.status, 503);
   }
+});
+
+test('节点首页只提供本地导入工具，不回显服务端密钥', async t => {
+  const secret = 'fixture-key-must-never-appear-in-html';
+  const mf = await start(t, secret);
+  const response = await mf.dispatchFetch('https://relay.test/');
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /text\/html/);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const csp = response.headers.get('content-security-policy');
+  assert.match(csp, /connect-src 'none'/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  const html = await response.text();
+  assert.equal(html.includes(secret), false);
+  assert.match(html, /id="key" type="password"/);
+  assert.match(html, /id="copy"/);
+  const nonce = html.match(/<script nonce="([^"]+)"/)[1];
+  assert.ok(csp.includes("script-src 'nonce-" + nonce + "'"));
 });
 
 test('capabilities, private endpoints and credential precedence', async t => {

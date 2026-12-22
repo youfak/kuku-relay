@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { importCode } from '../setup.js';
+
+test('一键部署：模板不含真实密钥，云端不依赖本地密钥文件', () => {
+  const read = name => readFileSync(new URL('../' + name, import.meta.url), 'utf8');
+  const pkg = JSON.parse(read('package.json'));
+  const config = JSON.parse(read('wrangler.jsonc'));
+  assert.equal(read('.dev.vars.example').trim(), 'KUKU_RELAY_KEY=');
+  assert.deepEqual(config.secrets.required, ['KUKU_RELAY_KEY']);
+  assert.ok(pkg.cloudflare.bindings.KUKU_RELAY_KEY.description);
+  assert.equal(pkg.scripts.deploy, 'wrangler deploy');
+  assert.match(pkg.scripts['deploy:local'], /--secrets-file \.relay-secret\.json/);
+  assert.deepEqual(config.migrations[0].new_sqlite_classes, ['RelayRoom', 'Directory']);
+});
 
 test('导入码与 Rust QuickImportPayload 字段一致，保留密钥特殊字符', () => {
   const key = '测试密钥 +/#?';

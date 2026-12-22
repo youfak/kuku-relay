@@ -65,10 +65,10 @@ jobs:
           tar -czf packages/worker-dist.tar.gz -C worker-dist .
           cd packages
           tar -tzf kuku-relay-cloudflare.tar.gz > sources.txt
-          for source in wrangler.jsonc package.json package-lock.json setup.js src/index.js; do
+          for source in wrangler.jsonc package.json package-lock.json .node-version .dev.vars.example setup.js src/index.js src/home.js; do
             grep -Fxq "cloudflare/$source" sources.txt
           done
-          if grep -E '(^|/)(node_modules|\.wrangler|\.dev\.vars[^/]*|\.env[^/]*|\.relay-secret\.json)(/|$)' sources.txt; then
+          if grep -Fvx 'cloudflare/.dev.vars.example' sources.txt | grep -E '(^|/)(node_modules|\.wrangler|\.dev\.vars[^/]*|\.env[^/]*|\.relay-secret\.json)(/|$)'; then
             echo "::error::Unexpected local files in the deployment archive"
             exit 1
           fi

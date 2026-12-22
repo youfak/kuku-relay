@@ -2,7 +2,18 @@
 
 这是独立的 Workers 实现，不需要运行 Rust 服务、购买域名、开放端口或配置证书。适合少量设备、间歇远控。**请在 Cloudflare 中选择 Workers Free**，部署脚本不会更改套餐，也不会为付费账号设置消费上限。
 
-## 部署
+## 一键部署（推荐，无需命令行）
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/youfak/kuku-relay/tree/main/cloudflare)
+
+1. 点击按钮，登录 Cloudflare，按提示连接 GitHub 或 GitLab。选择账号、仓库名和未被占用的 Worker 名。Cloudflare 会将本项目的 `cloudflare/` 子目录作为新仓库的根目录。
+2. 在 **Secrets** 中填写并保存 `KUKU_RELAY_KEY`（8～256 个 UTF-8 字节，建议用密码管理器生成至少 32 位随机密钥）。不要放进代码、URL 或普通明文变量。
+3. 保留默认部署命令和 Durable Objects 绑定，点击 **Deploy**。Wrangler 按配置创建两个 SQLite Durable Object 类并应用迁移，不需要另建数据库。首次使用时按提示开通 `workers.dev` 子域名。
+4. 打开部署结果中的 **HTTPS 根地址**，确认域名是自己的。输入第 2 步的同一密钥，点击生成并复制导入码，在控制端和被控端导入。页面仅在浏览器内生成，不核对密钥是否正确，也不会回显服务器保存的密钥。导入码等同于密钥，不要公开。
+
+如果未提示填写密钥、节点首页提示未配置或 `/healthz` 返回 503，请到 **Workers & Pages → 你的 Worker → Settings → Variables and Secrets** 添加或更新类型为 **Secret** 的 `KUKU_RELAY_KEY`，保存并部署。模板克隆只包含 Worker；从克隆仓库运行命令时无需再执行 `cd cloudflare`。参见 [Cloudflare 部署按钮说明](https://developers.cloudflare.com/workers/platform/deploy-buttons/)。
+
+## 命令行部署（可选）
 
 **从自动构建包开始**：登录 GitHub，进入 [CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml)，选择 `main` 上成功的构建，在 **Artifacts** 下载 `relay-cloudflare`。解压 GitHub 的 ZIP 后，在解压目录执行：
 
@@ -30,10 +41,10 @@ npx wrangler whoami
 - `setup` 仅在本地生成随机密钥，保存在 Git 忽略的 `.relay-secret.json`，重复执行不会覆盖。请妥善备份。部署时只通过 Wrangler 的 `--secrets-file` 上传此文件中的 `KUKU_RELAY_KEY`，不要向文件添加其他凭证。
 - 部署前如需本地开发，单独在 `.dev.vars` 中设置 `KUKU_RELAY_KEY=仅用于本地的测试密钥`，然后运行 `npm run dev`。测试本身使用临时密钥，不依赖 Cloudflare 账号。
 
-确认后执行：
+确认后执行以下命令上传本地生成的密钥。**注意**：旧版的 `npm run deploy` 现在使用 Cloudflare 已配置的 Secret，不再读取本地密钥文件。
 
 ```sh
-npm run deploy
+npm run deploy:local
 ```
 
 将下面的域名替换成命令返回的实际地址：
@@ -47,7 +58,7 @@ npm run import-code -- https://kuku-relay.example.workers.dev
 2. 在 KuKu 远程两端导入最后一行 `kuku-relay://v1/...`，或手填 `wss://kuku-relay.example.workers.dev` 和同一 Access Key。**导入码内含明文等价密钥，勿公开或放入日志。**
 3. 首选 WebSocket，网络拦截升级请求时可用 HTTPS 隧道。支持 P2P 的客户端可先试 UDP 直连，不要强制选择 UDP 中继。健康检查只验证入口，请再用两台设备测试画面、输入、断开和重连。
 
-升级时保留原密钥文件，更新代码后执行 `npm ci`、`npm test` 和 `npm run deploy`。重新部署可能令现有连接断开。若需回退云端版本，请在 Workers 的 Deployments 中选择兼容当前 DO 迁移的历史版本；本地撤销代码不会撤销云端发布或清除 DO 数据。
+使用本地密钥部署的节点，升级时保留原密钥文件，更新代码后执行 `npm ci`、`npm test` 和 `npm run deploy:local`。一键部署的节点沿用云端 Secret，不要用新生成的本地密钥覆盖。重新部署可能令现有连接断开。若需回退云端版本，请在 Workers 的 Deployments 中选择兼容当前 DO 迁移的历史版本；本地撤销代码不会撤销云端发布或清除 DO 数据。
 
 ## 实现与边界
 

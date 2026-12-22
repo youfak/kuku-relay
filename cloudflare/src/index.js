@@ -1,4 +1,5 @@
 import { capabilities, failure, splitSession } from './protocol.js';
+import { homeResponse } from './home.js';
 export { RelayRoom } from './room.js';
 export { Directory } from './directory.js';
 
@@ -28,7 +29,9 @@ async function route(request, env) {
   }
   if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
   const key = encode(env.KUKU_RELAY_KEY?.trim() || '');
-  if (key.length < 8 || key.length > 256) return failure(503, 'relay key not configured');
+  const configured = key.length >= 8 && key.length <= 256;
+  if (path === '/' && request.method === 'GET') return homeResponse(configured);
+  if (!configured) return failure(503, 'relay key not configured');
   if (request.method === 'GET') {
     if (path === '/healthz' || path === '/v1/healthz') {
       return Response.json({

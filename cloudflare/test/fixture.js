@@ -12,7 +12,7 @@ export async function start(t, secret = key) {
     log: new Log(LogLevel.ERROR),
     workers: [{
       name: config.name,
-      modules: [config.main, 'src/protocol.js', 'src/room.js', 'src/directory.js', 'src/tunnel.js', 'src/wire.js']
+      modules: [config.main, 'src/home.js', 'src/protocol.js', 'src/room.js', 'src/directory.js', 'src/tunnel.js', 'src/wire.js']
         .map(path => ({ type: 'ESModule', path })),
       compatibilityDate: config.compatibility_date,
       bindings: { KUKU_RELAY_KEY: secret },

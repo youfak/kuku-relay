@@ -6,6 +6,10 @@
 
 [English](./README.md) | **简体中文**
 
+[![一键部署到 Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/youfak/kuku-relay/tree/main/cloudflare)
+
+**免 VPS、免命令行**：点击上方按钮，在部署页面设置并保存 `KUKU_RELAY_KEY`。部署成功后，打开自己的 `https://…workers.dev/` 首页，输入相同密钥，生成并复制导入码。
+
 面向 **KuKu 远程（KuKu Remote）** 与 **KuKu 模拟器（KuKuVM）** 的开源高并发双通道自建中继与节点发现服务端。
 
 **没有 VPS？** 可按 [Cloudflare 免费额度部署指南](./cloudflare/README.md) 部署私有 WSS / KRP-HTTP 中继。支持连接休眠、定向发现、UDP 直连信令和外部 STUN 地址发布。免费节点不监听 UDP，原生 UDP 中继、同端口 STUN 和社区贡献模式见下文 Rust 完整版。

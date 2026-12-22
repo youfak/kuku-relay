@@ -5,13 +5,21 @@
   "engines": {
     "node": ">=22.19.0"
   },
+  "cloudflare": {
+    "bindings": {
+      "KUKU_RELAY_KEY": {
+        "description": "请自设并保存随机访问密钥（建议 32 位以上）。部署后在节点首页输入同一密钥生成导入码。 Use a random shared relay key (8–256 UTF-8 bytes)."
+      }
+    }
+  },
   "scripts": {
     "dev": "wrangler dev --local",
     "test": "node --test --test-timeout=30000 test/*.test.js",
     "check": "wrangler deploy --dry-run",
     "setup": "node setup.js init",
     "stun": "node stun.js",
-    "deploy": "wrangler deploy --secrets-file .relay-secret.json",
+    "deploy": "wrangler deploy",
+    "deploy:local": "wrangler deploy --secrets-file .relay-secret.json",
     "import-code": "node setup.js import"
   },
   "devDependencies": {
