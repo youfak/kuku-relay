@@ -8,6 +8,10 @@
 
 Open-source, high-concurrency dual-channel relay and peer discovery server for **KuKu Remote** and **KuKuVM**.
 
+**No VPS?** See the [Cloudflare Workers + Durable Objects guide](./cloudflare/README.md) for private WSS and KRP-HTTP relaying, WebSocket hibernation, targeted lookup, UDP punch signaling and external STUN discovery. Free-tier quotas apply. Native UDP relay, same-port STUN and community mode require the native server described below.
+
+Use a matching build of [youfak/kuku-remote](https://github.com/youfak/kuku-remote) for same-node HTTPS long-poll fallback in Auto mode and policy-filtered public STUN hints. The official packages and images below refer to the upstream Rust service.
+
 All release binaries and container images in [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) are built directly from this public repository via [GitHub Actions](./.github/workflows/ci-release.yml) with published `.sha256` checksums.
 
 <p align="center">

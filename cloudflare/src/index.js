@@ -1,0 +1,118 @@
+import { capabilities, failure, splitSession } from './protocol.js';
+export { RelayRoom } from './room.js';
+export { Directory } from './directory.js';
+
+const encode = value => new TextEncoder().encode(value);
+const digest = bytes => crypto.subtle.digest('SHA-256', bytes);
+const directory = new Map([
+  ['/v1/self-hosted/signal', 'GET'],
+  ['/v1/self-hosted/announce', 'POST'],
+  ['/v1/self-hosted/punch', 'POST'],
+]);
+const privateGets = new Set(['/v1/rendezvous/whoami', '/v1/peers', '/v1/self-hosted/peers']);
+
+async function authorized(request, url, key) {
+  const auth = request.headers.get('authorization') || '';
+  const token = url.searchParams.get('token')?.trim() ||
+    (/^[Bb]earer /.test(auth) ? auth.slice(7) : request.headers.get('x-kuku-relay-key'))?.trim();
+  if (!token || token.length > 256) return false;
+  const [a, b] = await Promise.all([digest(key), digest(encode(token))]);
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+
+async function route(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+    return failure(403, 'HTTPS required');
+  }
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
+  const key = encode(env.KUKU_RELAY_KEY?.trim() || '');
+  if (key.length < 8 || key.length > 256) return failure(503, 'relay key not configured');
+  if (request.method === 'GET') {
+    if (path === '/healthz' || path === '/v1/healthz') {
+      return Response.json({
+        ok: true, runtime: 'kuku-relay', mode: 'self_hosted', platform: 'cloudflare',
+        protocol_version: 2, auth_required: true, tls_enabled: true, udp_fast_enabled: false,
+        draining: false, auto_update_enabled: false, capabilities,
+      });
+    }
+    if (path === '/v1/relay/capabilities') return Response.json(capabilities);
+    if (path === '/v1/diag/ping') {
+      return Response.json({ ok: true, runtime: 'kuku-relay', ts: Number(url.searchParams.get('ts')),
+        server_ms: Date.now(), protocol_version: 2 });
+    }
+  }
+
+  const relay = /^\/v1\/relay\/([^/]+)$/.exec(path);
+  const http = /^\/v1\/relay-http\/([^/]+)\/(up|down|poll|close)$/.exec(path);
+  if (!http && !relay && !directory.has(path) && !privateGets.has(path)) return failure(404, 'not found');
+  const method = http && ['up', 'close'].includes(http[2]) ? 'POST' : directory.get(path) || 'GET';
+  if (request.method !== method) return failure(405, 'method not allowed');
+  const ip = request.headers.get('CF-Connecting-IP') || '';
+  const valid = await authorized(request, url, key);
+  // 每批上行与轮询仍需认证，但不是一次新的 WS 握手。
+  if ((!http || !valid) && !(await env.ADMISSION.limit({ key: ip || 'unknown' })).success) {
+    return failure(429, 'too many requests');
+  }
+  if (!valid) return failure(401, 'missing or invalid access key');
+
+  if (path === '/v1/rendezvous/whoami') {
+    return Response.json({ observed_ip: ip, observed_addr: ip, protocol_version: 2,
+      server_pubkey_hex: null, node_pubkey_hex: null });
+  }
+  if (privateGets.has(path)) {
+    return Response.json({ observed_ip: ip, discovery_disabled: true, peers: [], capabilities });
+  }
+
+  // 只向 DO 转交路由参数；不传播原始 URL、密钥或客户端伪造的内部头。
+  const headers = new Headers({ 'x-observed-ip': ip });
+  if (!http && request.method === 'GET') {
+    if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+      return failure(426, 'WebSocket upgrade required');
+    }
+    headers.set('Upgrade', 'websocket');
+  }
+  if (relay || http) {
+    let sid;
+    try { sid = decodeURIComponent((relay || http)[1]).trim(); }
+    catch { return failure(400, 'invalid session_id'); }
+    const role = url.searchParams.get('role')?.trim();
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(sid)) return failure(400, 'invalid session_id');
+    if (!['host', 'controller'].includes(role)) return failure(400, 'invalid role');
+    const { base, lane } = splitSession(sid);
+    headers.set('x-role', role);
+    headers.set('x-lane', lane);
+    const dest = new URL('https://room.internal/' + (http?.[2] || ''));
+    if (http) {
+      for (const name of ['ack', 'seq', 'wait_ms', 'claim', 'rewind']) {
+        const value = url.searchParams.get(name);
+        if (value === null) continue;
+        const max = name === 'claim' || name === 'rewind' ? 255n : 0xffffffffffffffffn;
+        if (!/^\d{1,20}$/.test(value) || BigInt(value) > max) return failure(400, 'invalid ' + name);
+        dest.searchParams.set(name, value);
+      }
+    }
+    return env.ROOMS.getByName(base).fetch(dest.href, { method, headers, body: request.body });
+  }
+  return env.DIRECTORY.getByName('private').fetch('https://directory.internal' + path, {
+    method: request.method, headers, body: request.body,
+  });
+}
+
+export default {
+  async fetch(request, env) {
+    const response = await route(request, env);
+    if (response.status === 101) return response;
+    const result = new Response(response.body, response);
+    if (response.ok && new URL(request.url).pathname === '/v1/self-hosted/punch') {
+      result.headers.set('X-Kuku-Relay-Caps', JSON.stringify(capabilities));
+    }
+    if (!result.headers.has('Cache-Control')) result.headers.set('Cache-Control', 'no-store');
+    result.headers.set('Access-Control-Expose-Headers', 'x-kuku-relay-caps, content-length');
+    result.headers.set('Access-Control-Allow-Origin', '*');
+    result.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    result.headers.set('Access-Control-Allow-Headers', 'authorization, content-type, x-kuku-relay-key, cache-control');
+    return result;
+  },
+};

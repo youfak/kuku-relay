@@ -1,0 +1,22 @@
+{
+  "name": "kuku-relay-cloudflare",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "test": "node --test --test-timeout=30000 test/*.test.js",
+    "check": "wrangler deploy --dry-run",
+    "setup": "node setup.js init",
+    "stun": "node stun.js",
+    "deploy": "wrangler deploy --secrets-file .relay-secret.json",
+    "import-code": "node setup.js import"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261216.0",
+    "wrangler": "4.176.0",
+    "ws": "8.23.1"
+  }
+}

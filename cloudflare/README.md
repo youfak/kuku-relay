@@ -1,0 +1,78 @@
+# 不租 VPS：用 Cloudflare 免费额度部署 KuKu 私有 WSS / HTTPS 中继
+
+这是独立的 Workers 实现，不需要运行 Rust 服务、购买域名、开放端口或配置证书。适合少量设备、间歇远控。**请在 Cloudflare 中选择 Workers Free**，部署脚本不会更改套餐，也不会为付费账号设置消费上限。
+
+## 部署
+
+准备一个 Cloudflare 账号、Node.js 22.19+（推荐 24 LTS）和 npm。在仓库根目录执行：
+
+```sh
+cd cloudflare
+npm ci
+npm test
+npm run check
+npm run setup
+npx wrangler login
+npx wrangler whoami
+```
+
+- 首次使用请在 Cloudflare 控制台 **Workers & Pages** 开通 `workers.dev` 子域名。确认登录的账号和套餐正确。
+- 默认 Worker 名为 `kuku-relay`。若同一账号已经有同名服务，**先修改** `wrangler.jsonc` 的 `name`，避免覆盖。不要修改已有部署的 DO 类名和迁移记录。
+- `setup` 仅在本地生成随机密钥，保存在 Git 忽略的 `.relay-secret.json`，重复执行不会覆盖。请妥善备份。部署时只通过 Wrangler 的 `--secrets-file` 上传此文件中的 `KUKU_RELAY_KEY`，不要向文件添加其他凭证。
+- 部署前如需本地开发，单独在 `.dev.vars` 中设置 `KUKU_RELAY_KEY=仅用于本地的测试密钥`，然后运行 `npm run dev`。测试本身使用临时密钥，不依赖 Cloudflare 账号。
+
+确认后执行：
+
+```sh
+npm run deploy
+```
+
+将下面的域名替换成命令返回的实际地址：
+
+```sh
+curl -fsS https://kuku-relay.example.workers.dev/healthz
+npm run import-code -- https://kuku-relay.example.workers.dev
+```
+
+1. 健康检查应返回 `ok: true`、`mode: "self_hosted"`、`platform: "cloudflare"`。未设置密钥或密钥长度不合规会返回 503。
+2. 在 KuKu 远程两端导入最后一行 `kuku-relay://v1/...`，或手填 `wss://kuku-relay.example.workers.dev` 和同一 Access Key。**导入码内含明文等价密钥，勿公开或放入日志。**
+3. 首选 WebSocket，网络拦截升级请求时可用 HTTPS 隧道。支持 P2P 的客户端可先试 UDP 直连，不要强制选择 UDP 中继。健康检查只验证入口，请再用两台设备测试画面、输入、断开和重连。
+
+升级时保留原密钥文件，更新代码后执行 `npm ci`、`npm test` 和 `npm run deploy`。重新部署可能令现有连接断开。若需回退云端版本，请在 Workers 的 Deployments 中选择兼容当前 DO 迁移的历史版本；本地撤销代码不会撤销云端发布或清除 DO 数据。
+
+## 实现与边界
+
+- 入口支持共享密钥（UTF-8 8～256 字节）。优先读取 `?token=`，其次是 Bearer 和 `X-Kuku-Relay-Key`。建议使用请求头，防止 URL 日志保存密钥。受保护的非隧道入口和认证失败的 HTTP 隧道请求按来源 IP、边缘位置限制为每 60 秒 120 次。隧道的每次 HTTP 操作均需鉴权，合法流量不消耗该准入配额。
+- `GET /v1/relay/{session_id}?role=host|controller`：主房间一个 SQLite Durable Object，同房间同通道按先到先配对。主房间最多 128 条连接、32 个子通道，单通道最多 32 个等待端。支持 `__media` 等子通道，最后一对主桥退出会关闭子通道。
+- 使用 WebSocket Hibernation API 和连接附件恢复配对，用 DO Alarm 清理等待端。host 等 90 秒、controller 等 7.5 秒；实际关闭时间受闹钟调度影响。每个等待端最多暂存 16 条、共 64 KiB 的提前帧到 DO 存储，配对或退出后清理。已配对的媒体不写入存储。沿用 Rust 的二进制 KRP 帧头检查，不解密或验证客户端密文内容。
+- 目录 DO 提供 `/v1/self-hosted/{signal,announce,punch}` 的注册、心跳与定向查找；不广播设备列表。HTTP 登记与 WS 连接各限 64 个；40 秒后记录过期，HTTP 数据在后续访问时清理。只保留必要字段，快照超过 1900 字节时舍弃 targets。
+- 支持健康检查、能力查询、诊断 ping、whoami。不含原生 UDP 中继、同端口 STUN、Raw Stream、测速、完整信令扩展或社区节点功能。需要这些功能请用 [Rust 版](../README.zh-CN.md)。
+
+## UDP 直连与外部 STUN
+
+[免费套餐不含 Spectrum UDP 入口](https://developers.cloudflare.com/spectrum/protocols-per-plan/)。`workers.dev` 上没有 KRP-UDP 或 STUN 监听端口。能力接口保持 `supports_udp_fast=false`、`supports_stun_udp=false`，另行声明 `supports_p2p_punch=true` 和扩展字段 `stun_servers: ["stun:stun.cloudflare.com:3478"]`。
+
+1. 支持自定义 STUN 的客户端可使用 [Cloudflare 公共 STUN](https://developers.cloudflare.com/realtime/turn/faq/)。客户端应在实际用于直连的 UDP 套接字上执行 Binding。仅识别同端口 STUN 的旧版客户端需要适配；服务端发布地址不会自动修改客户端。
+2. 被控端保持信令注册。控制端向 `/v1/self-hosted/punch` 提交目标、候选地址和打洞参数。节点转发 `punch_hole_offer`，等待匹配的 `punch_hole_ready` 最多 520 ms。支持 `punch_token`、`nat_kind`、`nat_stride` 和 `hairpin`。仅通过认证并命中设备的查询会返回其登记的 LAN/WAN 候选地址；即时应答里的新地址不写入目录。`punched: true` 表示收到应答，并非 UDP 已连通。只向可信设备分享密钥。
+3. UDP 数据在两端之间直传。超时、对称 NAT 或网络封锁时由客户端切换到 WSS 或 HTTPS。可选诊断：在客户端机器运行 `npm run stun` 或 `npm run stun -- --ipv6`，将访问公共 STUN 服务。显示的映射只属于测试套接字，不要复制给其他应用。
+
+## KRP-HTTP v1
+
+配套 [youfak/kuku-remote](https://github.com/youfak/kuku-remote) 需使用包含本次适配的源码构建。原生端自动模式在已配置私有 WSS 数据通道升级超时、响应前断开或部分代理拒绝升级时，可切换到同一节点的 HTTPS 长轮询。认证被拒、证书无效、已升级后的握手失败不触发回退。浏览器还支持流式下行。信令仍需 WebSocket，不能保证所有禁止 WS 的网络都能完成设备发现。
+
+入口为 `/v1/relay-http/{session_id}/{操作}?role=host|controller`，与 WS 共用房间和配对队列。每个通道每个角色仅一个 HTTP 端点。
+
+- `POST up`：单次最多 8 MiB、4096 帧。13 字节帧头依次为类型、u64 小端序号、u32 小端长度。请求参数 `seq` 从 1 递增，支持 64 批乱序、去重；0 表示直接发送。
+- `GET down`：开启流，先发保活，空闲每 12 秒保活，约 75 秒轮换。用已收到的 `ack` 恢复，新流替换旧流。已发送数据仅保留约 2 MiB 重放尾部。
+- `GET poll`：长轮询，`wait_ms` 默认 15000、上限 20000。`claim=1` 共享领取游标，`rewind=1` 回退至 ACK。没有新数据时返回保活帧。
+- `POST close`：关闭端点，通知对端 EOF。HTTP 缓存仅在内存中，房间总预算 32 MiB；空闲约 40 秒后清理。HTTP 使用期间房间不按纯 WS 方式休眠；重启或部署后需要重连。
+
+## 免费额度怎么估算
+
+HTTP 每次上行、轮询或重建流都会产生请求，**不享受 WebSocket 的 20:1 折算**。例如每秒 10 次上行，一小时就是 36,000 次入口请求，尚未计入下行与其他设备。优先用 WS，HTTP 只作兼容路径。
+
+[Workers Free](https://developers.cloudflare.com/workers/platform/limits/) 入口请求每天 100,000 次。[Durable Objects Free](https://developers.cloudflare.com/durable-objects/platform/pricing/) 另计每天 100,000 次请求、13,000 GB-s，以及独立的存储及读写额度。不同房间和其他应用共享对应账号额度。
+
+DO 收到的 WebSocket 消息按 20:1 折算计费用量，发出消息不计此项。双向合计每秒 100 条入站消息，一小时约消耗 18,000 次 DO 请求，另计握手、登记、查询、闹钟等。视频帧率不等于 WebSocket 消息率。超出免费额度后请求可能失败。
+
+[休眠](https://developers.cloudflare.com/durable-objects/best-practices/websockets/) 只节省空闲期间的运行时长，持续视频、频繁应用层心跳仍有消耗。请在控制台监控 Workers 与 Durable Objects 两边的请求量、运行时长和存储写入。

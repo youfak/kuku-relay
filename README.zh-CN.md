@@ -8,6 +8,10 @@
 
 面向 **KuKu 远程（KuKu Remote）** 与 **KuKu 模拟器（KuKuVM）** 的开源高并发双通道自建中继与节点发现服务端。
 
+**没有 VPS？** 可按 [Cloudflare 免费额度部署指南](./cloudflare/README.md) 部署私有 WSS / KRP-HTTP 中继。支持连接休眠、定向发现、UDP 直连信令和外部 STUN 地址发布。免费节点不监听 UDP，原生 UDP 中继、同端口 STUN 和社区贡献模式见下文 Rust 完整版。
+
+配套 [youfak/kuku-remote 客户端](https://github.com/youfak/kuku-remote) 的适配版在自动模式下支持同节点 HTTPS 长轮询回退，并按本地策略选择公共 STUN。请使用包含适配代码的版本；下方官方发布包和容器对应上游 Rust 服务。
+
 所有预编译安装包与容器镜像均由本公开仓库通过 [GitHub Actions](./.github/workflows/ci-release.yml) 从源码透明构建并发布至 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest)，随包附带 `.sha256` 校验文件，全流程公开可审计。
 
 <p align="center">
