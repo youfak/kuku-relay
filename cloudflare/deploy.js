@@ -95,6 +95,9 @@ export function deploy(args, {
     if (!items.some(item => item?.name === secret && item.type === 'secret_text')) {
       return fail('缺少运行时 Secret：KUKU_RELAY_KEY。请在 Worker → 设置 → 运行时变量和密钥中选择 Secret 并设置新随机密钥，再重试。普通文本变量和构建变量不适用。');
     }
+    if (items.some(item => item?.name === 'KUKU_ADMIN_KEY' && item.type !== 'secret_text')) {
+      return fail('管理员密钥 KUKU_ADMIN_KEY 必须使用 Secret 类型。');
+    }
   }
 
   const result = run(command);

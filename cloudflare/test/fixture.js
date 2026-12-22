@@ -13,6 +13,7 @@ export async function start(t, secret = key, vars = {}) {
     workers: [{
       name: config.name,
       modules: [config.main, 'src/home.js', 'src/protocol.js', 'src/readiness.js',
+        'src/traffic.js', 'src/policy.js', 'src/admin.js', 'src/control.js', 'src/console.js',
         'src/room.js', 'src/directory.js', 'src/tunnel.js', 'src/wire.js']
         .map(path => ({ type: 'ESModule', path })),
       compatibilityDate: config.compatibility_date,

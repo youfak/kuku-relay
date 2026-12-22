@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
+import { Control } from './control.js';
 import { failure, sanitizeAddresses } from './protocol.js';
 
 const TTL = 40_000;
@@ -177,6 +178,32 @@ function inheritRegistration(peer, previous) {
 export class Directory extends DurableObject {
   // 等待者仅在对应 HTTP 请求存活期间驻留内存，打洞令牌与即时应答不写入 KV 或附件。
   #pending = new Map();
+  #control;
+
+  #admin() {
+    if (this.ctx.id.name !== '/admin') throw new Error('wrong object');
+    return this.#control ??= new Control(this.ctx);
+  }
+
+  manage(action, data) { return this.#admin().run(action, data); }
+  recordTraffic(delta) { this.#admin().traffic(delta); }
+  sampleRequest() { this.#admin().sample(); }
+
+  online() {
+    // 只返回在线标识与上报时间，避免将 IP、地址候选或公钥带进控制台。
+    const now = Date.now();
+    const seen = new Map();
+    const add = peer => {
+      if (active(peer, now) && peer.last_seen_ms > (seen.get(peer.device_id) ?? 0)) {
+        seen.set(peer.device_id, peer.last_seen_ms);
+      }
+    };
+    for (const [, peer] of this.ctx.storage.kv.list()) add(peer);
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState === WebSocket.OPEN) add(snapshot(ws).peer);
+    }
+    return [...seen].map(([id, at]) => ({ id, at })).sort((a, b) => b.at - a.at);
+  }
 
   ready() {
     // 控制字符不属于合法的 device_id；仅读取，不遍历或清理业务记录。

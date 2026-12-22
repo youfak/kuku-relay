@@ -49,6 +49,7 @@ test('缺失、明文、无权限或列表异常均在 deploy 前失败，不打
   for (const list of [
     ok('[]'), ok('{}'), ok(fake), { status: 1, stderr: fake },
     ok(JSON.stringify([{ name: key, type: 'plain_text', text: fake }])),
+    ok(JSON.stringify([{ name: key, type: 'secret_text' }, { name: 'KUKU_ADMIN_KEY', type: 'plain_text' }])),
     ok(JSON.stringify([{ name: 'OTHER', type: 'secret_text' }])),
   ]) {
     const { calls, result } = simulate([], list);

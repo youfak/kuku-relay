@@ -7,6 +7,25 @@ export function relayKeyBytes(value) {
   return bytes.length >= 8 && bytes.length <= 256 ? bytes : null;
 }
 
+// 管理凭据只允许 HTTP 头可安全承载的可见 ASCII，不与节点或设备凭据共用。
+export function adminKeyBytes(env) {
+  const admin = env.KUKU_ADMIN_KEY;
+  if (typeof admin !== 'string' || !/^[!-~]{32,256}$/.test(admin) ||
+      admin.startsWith('krd_') || admin === env.KUKU_RELAY_KEY?.trim()) return null;
+  return new TextEncoder().encode(admin);
+}
+
+export function buildInfo(env) {
+  const version = env.KUKU_RELAY_VERSION;
+  const revision = env.KUKU_RELAY_REVISION;
+  return {
+    version: typeof version === 'string' && /^\d{1,8}(?:\.\d{1,8}){2,3}$/.test(version)
+      ? version : 'unknown',
+    revision: typeof revision === 'string' && /^[0-9a-f]{12}$/i.test(revision)
+      ? revision : 'unknown',
+  };
+}
+
 export const capabilities = {
   protocol_version: 2,
   max_parallel_lanes: 8,

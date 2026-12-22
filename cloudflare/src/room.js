@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
-import { capabilities, failure, validFrame } from './protocol.js';
+import { adminKeyBytes, capabilities, failure, validFrame } from './protocol.js';
+import { RoomTraffic } from './traffic.js';
 import { HttpBudget, HttpTunnel, readBatch } from './tunnel.js';
 import { EOF } from './wire.js';
 
@@ -18,6 +19,7 @@ const empty = () => new Response(null, { status: 204 });
 export class RelayRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.traffic = adminKeyBytes(env) ? new RoomTraffic(ctx, env.DIRECTORY) : null;
     this.sockets = new Map();
     this.http = new Map();
     this.httpBudget = new HttpBudget();
@@ -101,6 +103,8 @@ export class RelayRoom extends DurableObject {
         if (socket.ws) {
           for (const frame of early) socket.ws.send(frame);
         }
+        // 未配对时只缓存；确认对端接受整批后再计数一次。
+        this.traffic?.add(partner.meta.role, partner.meta.early);
         if (partner.http) partner.http.clearEarly();
         else this.ctx.storage.kv.delete(partner.meta.id);
       }
@@ -272,6 +276,7 @@ export class RelayRoom extends DurableObject {
     if (!peer || !openSocket(peer)) return this.disconnect(meta);
     try {
       (peer.http || peer.ws).send(data);
+      this.traffic?.add(meta.role, data.byteLength);
       return true;
     } catch (err) {
       if (err.status === 413) {

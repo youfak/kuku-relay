@@ -10,6 +10,8 @@
 
 **免 VPS、免命令行**：点击上方按钮，在部署页面设置并保存 `KUKU_RELAY_KEY`。部署成功后，打开自己的 `https://…workers.dev/` 首页，输入相同密钥，生成并复制导入码。
 
+**可选管理面板**：为 Cloudflare Worker 单独添加运行时 Secret `KUKU_ADMIN_KEY`，打开 `/admin` 查看实时流量、在线设备、请求预算估算及审计记录，执行连接诊断，签发和撤销设备密钥。切换白名单前请先为两端分别授权。[启用步骤与统计口径](./cloudflare/README.md#节点管理面板)。
+
 **已连接 Git 仓库？** 使用运行时 **Secret**，不要用普通变量。将原先的直接 Wrangler 命令切换到带密钥类型预检的部署脚本，见[已有仓库和旧节点升级](./cloudflare/README.md#已有仓库和旧节点升级)。
 
 面向 **KuKu 远程（KuKu Remote）** 与 **KuKu 模拟器（KuKuVM）** 的开源高并发双通道自建中继与节点发现服务端。

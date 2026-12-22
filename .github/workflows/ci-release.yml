@@ -72,7 +72,7 @@ jobs:
           tar -czf packages/worker-dist.tar.gz -C worker-dist .
           cd packages
           tar -tzf kuku-relay-cloudflare.tar.gz > sources.txt
-          for source in wrangler.jsonc package.json package-lock.json .node-version .dev.vars.example deploy.js setup.js src/index.js src/home.js src/readiness.js; do
+          for source in wrangler.jsonc package.json package-lock.json .node-version .dev.vars.example deploy.js setup.js src/index.js src/home.js src/readiness.js src/admin.js src/console.js src/control.js src/policy.js src/traffic.js; do
             grep -Fxq "cloudflare/$source" sources.txt
           done
           if grep -Fvx 'cloudflare/.dev.vars.example' sources.txt | grep -E '(^|/)(node_modules|\.wrangler|\.dev\.vars[^/]*|\.env[^/]*|\.relay-secret\.json)(/|$)'; then

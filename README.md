@@ -10,6 +10,8 @@
 
 **No VPS or CLI required.** Set and save `KUKU_RELAY_KEY` in the deployment form. Open your new `https://…workers.dev/` homepage and enter the same key to generate a private KuKu import code.
 
+**Optional Cloudflare console:** Set a separate random `KUKU_ADMIN_KEY` (32–256 printable ASCII characters without spaces) as a runtime **Secret**. Sign in at `/admin` for live relay rates, online registrations, a sampled Workers request budget, readiness and WebSocket echo tests, device credentials and audit history. Issue separate credentials before disabling the shared key. Blocking or revoking a credential rejects future requests, not established WebSockets. Removing the admin secret restores shared-key access. [Console guide](./cloudflare/README.md#节点管理面板).
+
 **Existing Git integration:** Set `KUKU_RELAY_KEY` as a runtime **Secret**, not a text or build variable. Rotate any key previously printed in logs. For the full repository, set the build root to `cloudflare` and deploy with `npm run deploy -- --name YOUR-WORKER`. For a standalone template clone, use `/` and `npm run deploy`. Calling Wrangler directly bypasses the secret-type preflight.
 
 Open-source, high-concurrency dual-channel relay and peer discovery server for **KuKu Remote** and **KuKuVM**.

@@ -1,4 +1,5 @@
-import { capabilities, failure, relayKeyBytes, splitSession } from './protocol.js';
+import { adminKeyBytes, buildInfo, capabilities, failure, relayKeyBytes, splitSession } from './protocol.js';
+import { adminRoute, relayAuthorized, sampleUsage } from './admin.js';
 import { homeResponse } from './home.js';
 import { readiness } from './readiness.js';
 export { RelayRoom } from './room.js';
@@ -14,35 +15,36 @@ const directory = new Map([
 const readyPath = '/v1/diag/ready';
 const privateGets = new Set([readyPath, '/v1/rendezvous/whoami', '/v1/peers', '/v1/self-hosted/peers']);
 
-async function authorized(request, url, key) {
+async function authorized(request, url, key, env) {
   const auth = request.headers.get('authorization') || '';
   const token = url.searchParams.get('token')?.trim() ||
     (/^[Bb]earer /.test(auth) ? auth.slice(7) : request.headers.get('x-kuku-relay-key'))?.trim();
   if (!token || token.length > 256) return false;
   const [a, b] = await Promise.all([digest(key), digest(encode(token))]);
-  return crypto.subtle.timingSafeEqual(a, b);
+  return relayAuthorized(env, token, b, crypto.subtle.timingSafeEqual(a, b));
 }
 
-async function route(request, env) {
+async function route(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
   if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
     return failure(403, 'HTTPS required');
   }
-  if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
   const key = relayKeyBytes(env.KUKU_RELAY_KEY);
-  if (path === '/' && request.method === 'GET') return homeResponse(Boolean(key));
+  const managed = !!adminKeyBytes(env);
+  if (managed) sampleUsage(env, ctx);
+  if (path === '/admin' || path.startsWith('/admin/')) {
+    return adminRoute(request, url, env, ctx);
+  }
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
+  if (path === '/' && request.method === 'GET') return homeResponse(Boolean(key), managed);
   if (!key) return failure(503, 'relay key not configured');
+  if (env.KUKU_ADMIN_KEY !== undefined && !managed) return failure(503, 'invalid admin configuration');
   if (request.method === 'GET') {
     if (path === '/healthz' || path === '/v1/healthz') {
-      const version = env.KUKU_RELAY_VERSION;
-      const revision = env.KUKU_RELAY_REVISION;
       return Response.json({
         ok: true, runtime: 'kuku-relay', mode: 'self_hosted', platform: 'cloudflare',
-        version: typeof version === 'string' && /^\d{1,8}(?:\.\d{1,8}){2,3}$/.test(version)
-          ? version : 'unknown',
-        revision: typeof revision === 'string' && /^[0-9a-f]{12}$/i.test(revision)
-          ? revision : 'unknown',
+        ...buildInfo(env),
         protocol_version: 2, auth_required: true, tls_enabled: true, udp_fast_enabled: false,
         draining: false, auto_update_enabled: false, capabilities,
       });
@@ -60,7 +62,7 @@ async function route(request, env) {
   const method = http && ['up', 'close'].includes(http[2]) ? 'POST' : directory.get(path) || 'GET';
   if (request.method !== method) return failure(405, 'method not allowed');
   const ip = request.headers.get('CF-Connecting-IP') || '';
-  const valid = await authorized(request, url, key);
+  const valid = await authorized(request, url, key, env);
   // 每批上行与轮询仍需认证，但不是一次新的 WS 握手。
   // 已认证的只读探针单独计数，不与正常会话竞争握手额度。
   const bucket = valid && path === readyPath ? 'ready' : (valid ? 'open:' : 'fail:') + (ip || 'unknown');
@@ -116,11 +118,20 @@ async function route(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
-    const response = await route(request, env);
+  async fetch(request, env, ctx) {
+    let response;
+    try { response = await route(request, env, ctx); }
+    catch { response = failure(503, 'relay temporarily unavailable'); }
     if (response.status === 101) return response;
     const result = new Response(response.body, response);
-    if (response.ok && new URL(request.url).pathname === '/v1/self-hosted/punch') {
+    const path = new URL(request.url).pathname;
+    if (path === '/admin' || path.startsWith('/admin/')) {
+      result.headers.set('Cache-Control', 'no-store');
+      result.headers.set('X-Content-Type-Options', 'nosniff');
+      result.headers.set('Referrer-Policy', 'no-referrer');
+      return result;
+    }
+    if (response.ok && path === '/v1/self-hosted/punch') {
       result.headers.set('X-Kuku-Relay-Caps', JSON.stringify(capabilities));
     }
     if (!result.headers.has('Cache-Control')) result.headers.set('Cache-Control', 'no-store');

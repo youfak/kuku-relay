@@ -14,7 +14,7 @@ const setup = `
 const importer = `
   <section>
     <h1>生成节点导入码</h1>
-    <p>输入部署时设置的密钥，再将导入码粘贴到 KuKu 远程的控制端和被控端。</p>
+    <p>输入共享访问密钥或管理员为此设备签发的独立密钥。请勿输入管理员密钥。</p>
     <label for="key">访问密钥</label>
     <input id="key" type="password" autocomplete="off" placeholder="KUKU_RELAY_KEY"
       spellcheck="false" autocapitalize="none" aria-describedby="privacy">
@@ -133,7 +133,7 @@ const styles = `
   #privacy { margin-top: 22px; border-top: 1px solid #e2ebed; padding-top: 16px; font-size: 14px }
   footer { display: flex; justify-content: space-between; margin-top: 16px; font-size: 14px }`;
 
-export function homeResponse(configured) {
+export function homeResponse(configured, managed = false) {
   const nonce = crypto.randomUUID();
   const html = `<!doctype html>
 <html lang="zh-CN">
@@ -160,7 +160,7 @@ export function homeResponse(configured) {
       <noscript>请启用 JavaScript 以显示节点地址和生成导入码。</noscript>
       ${configured ? importer : setup}
     </article>
-    <footer>Cloudflare Workers <a id="health" href="/healthz">健康检查 →</a></footer>
+    <footer>Cloudflare Workers ${managed ? '<a href="/admin">节点管理</a>' : ''} <a id="health" href="/healthz">健康检查 →</a></footer>
   </main>
   <script nonce="${nonce}">${script}</script>
 </body>
