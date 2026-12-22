@@ -18,9 +18,9 @@ Open-source, high-concurrency dual-channel relay and peer discovery server for *
 
 Use a matching build of [youfak/kuku-remote](https://github.com/youfak/kuku-remote) for same-node HTTPS long-poll fallback in Auto mode and policy-filtered public STUN hints. The official packages and images below refer to the upstream Rust service.
 
-**Fork builds:** Push to `main` or run [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) in `build` mode. Download `relay-bin-*` (Linux x64/ARM64, macOS Intel/Apple Silicon, Windows x64) or `relay-cloudflare` (deployment sources and bundled Worker) with SHA-256 checksums under **Artifacts** for 14 days. Normal builds do not publish releases or images or deploy Workers. The separate `retag-latest` mode is for image maintenance.
+**[Latest community release](https://github.com/youfak/kuku-relay/releases/latest):** Push to `main` or run [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) on `main` in `build` mode. Once Linux x64/ARM64, macOS Intel/Apple Silicon, Windows x64 and Cloudflare packages all pass verification, the workflow publishes `community-v<four-part-version>-r<run-number>` and `SHA256SUMS`. Artifacts are also retained for 14 days. Community publishing does not push Docker images or deploy Workers.
 
-[Sync upstream](https://github.com/youfak/kuku-relay/actions/workflows/sync-upstream.yml) checks `kukuvm/kuku-relay:main` every six hours or on demand. It skips unchanged revisions and stops on conflicts, downgrades or changes to GitHub automation. Successful merges trigger build-only packages with a four-part version suffix, e.g. `relay-cloudflare-v0.1.9.029`. Cloudflare Git deployments follow their own settings.
+[Sync upstream](https://github.com/youfak/kuku-relay/actions/workflows/sync-upstream.yml) checks `kukuvm/kuku-relay:main` every six hours or on demand. It skips unchanged revisions and stops on conflicts, downgrades or changes to GitHub automation. Successful merges trigger community builds and releases. Cloudflare Git deployments follow their own settings.
 
 The [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) and container images below are upstream releases.
 

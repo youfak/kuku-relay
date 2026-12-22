@@ -18,9 +18,9 @@
 
 配套 [youfak/kuku-remote 客户端](https://github.com/youfak/kuku-remote) 的适配版在自动模式下支持同节点 HTTPS 长轮询回退，并按本地策略选择公共 STUN。请使用包含适配代码的版本；下方官方发布包和容器对应上游 Rust 服务。
 
-**本仓库自动打包**：推送到 `main`，或在 [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) 手动运行 `build`。在运行页 **Artifacts** 下载 `relay-bin-*`（Linux x64/ARM64、macOS Intel/Apple Silicon、Windows x64）或 `relay-cloudflare`（部署源码、Worker 编译产物），附 SHA-256 校验值，保留 14 天。普通构建不发布 Release、镜像，也不部署 Worker。`retag-latest` 是单独的镜像维护操作。
+**[下载最新社区版](https://github.com/youfak/kuku-relay/releases/latest)**：推送到 `main`，或在 [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) 手动运行 `main` 的 `build`。五个原生目标（Linux x64/ARM64、macOS Intel/Apple Silicon、Windows x64）及 Cloudflare Worker 全部构建并校验通过后，自动发布 `community-v<四段版本>-r<构建序号>` 和 `SHA256SUMS`。Actions 产物另保留 14 天。社区发布不推送 Docker、不部署 Worker。
 
-[Sync upstream](https://github.com/youfak/kuku-relay/actions/workflows/sync-upstream.yml) 每 6 小时检查一次 `kukuvm/kuku-relay:main`，也可手动运行。无新提交时不重复构建；合并冲突、版本倒退或上游修改 Actions 配置时停止。成功合并后仅触发构建，下载包名带四段版本号，例如 `relay-cloudflare-v0.1.9.029`。已连接 Git 的 Cloudflare 项目按其部署设置独立触发。
+[Sync upstream](https://github.com/youfak/kuku-relay/actions/workflows/sync-upstream.yml) 每 6 小时检查一次 `kukuvm/kuku-relay:main`，也可手动运行。无新提交时不重复构建；合并冲突、版本倒退或上游修改 Actions 配置时停止。成功合并后触发社区构建与发布。已连接 Git 的 Cloudflare 项目按其部署设置独立触发。
 
 下文 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) 和容器镜像为上游正式发布。
 

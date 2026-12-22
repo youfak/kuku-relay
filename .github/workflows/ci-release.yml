@@ -41,6 +41,8 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.mode == 'build'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -177,6 +179,51 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 14
+
+  community-release:
+    name: Publish community relay packages
+    needs: [release-binaries, cloudflare]
+    if: github.repository == 'youfak/kuku-relay' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.mode == 'build')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.cloudflare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: relay-bin-*-v${{ needs.cloudflare.outputs.version }}
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: relay-cloudflare-v${{ needs.cloudflare.outputs.version }}
+          path: worker
+      - name: Check native and Worker assets
+        run: |
+          set -euo pipefail
+          test "$(cat worker/COMMIT)" = "$GITHUB_SHA"
+          (cd worker && sha256sum --check --strict SHA256SUMS)
+          cd dist
+          for platform in linux-x86_64 linux-aarch64 darwin-arm64 darwin-x86_64 windows-x86_64.exe; do
+            test -s "kuku-relay-$platform"
+            sha256sum --check --strict "kuku-relay-$platform.sha256"
+          done
+          cp ../worker/kuku-relay-cloudflare.tar.gz ../worker/worker-dist.tar.gz .
+          sha256sum * > SHA256SUMS
+      - name: Publish binaries and Worker without retagging Docker
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "Newer main detected; skipping obsolete release."
+            exit 0
+          fi
+          gh release create "community-v$VERSION-r$GITHUB_RUN_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest --title "KuKu Relay $VERSION · Community $GITHUB_RUN_NUMBER" \
+            --notes "Community build $GITHUB_SHA · Linux / macOS / Windows / Cloudflare Workers. Use kuku-relay-cloudflare.tar.gz for Worker deployment. Verify downloads with SHA256SUMS." dist/*
 
   publish-binaries:
     needs: release-binaries
