@@ -20,6 +20,8 @@ Use a matching build of [youfak/kuku-remote](https://github.com/youfak/kuku-remo
 
 **Fork builds:** Push to `main` or run [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) in `build` mode. Download `relay-bin-*` (Linux x64/ARM64, macOS Intel/Apple Silicon, Windows x64) or `relay-cloudflare` (deployment sources and bundled Worker) with SHA-256 checksums under **Artifacts** for 14 days. Normal builds do not publish releases or images or deploy Workers. The separate `retag-latest` mode is for image maintenance.
 
+[Sync upstream](https://github.com/youfak/kuku-relay/actions/workflows/sync-upstream.yml) checks `kukuvm/kuku-relay:main` every six hours or on demand. It skips unchanged revisions and stops on conflicts, downgrades or changes to GitHub automation. Successful merges trigger build-only packages with a four-part version suffix, e.g. `relay-cloudflare-v0.1.9.029`. Cloudflare Git deployments follow their own settings.
+
 The [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) and container images below are upstream releases.
 
 <p align="center">

@@ -33,7 +33,7 @@
 
 ## 命令行部署（可选）
 
-**从自动构建包开始**：登录 GitHub，进入 [CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml)，选择 `main` 上成功的构建，在 **Artifacts** 下载 `relay-cloudflare`。解压 GitHub 的 ZIP 后，在解压目录执行：
+**从自动构建包开始**：登录 GitHub，进入 [CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml)，选择 `main` 上成功的构建，在 **Artifacts** 下载 `relay-cloudflare-v<版本号>`。解压 GitHub 的 ZIP 后，在解压目录执行：
 
 ```sh
 sha256sum -c SHA256SUMS

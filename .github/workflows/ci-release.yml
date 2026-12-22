@@ -57,10 +57,15 @@ jobs:
           timeout 60s npm test
           npm run deploy -- --dry-run --outdir ../worker-dist
       - name: Package tracked deployment sources and compiled bundle
+        id: version
         run: |
           set -euo pipefail
           test -s worker-dist/index.js
           mkdir -p packages
+          version=$(tr -d '\r' < VERSION)
+          [[ "$version" =~ ^[0-9]+([.][0-9]+){3}$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          cp VERSION packages/VERSION
           git archive --format=tar.gz -o packages/kuku-relay-cloudflare.tar.gz HEAD cloudflare LICENSE
           tar -czf packages/worker-dist.tar.gz -C worker-dist .
           cd packages
@@ -78,7 +83,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: github.event_name != 'pull_request'
         with:
-          name: relay-cloudflare
+          name: relay-cloudflare-v${{ steps.version.outputs.version }}
           path: packages/
           if-no-files-found: error
           retention-days: 14
@@ -124,11 +129,15 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary & SHA-256
+        id: build
         shell: bash
         run: |
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             export KUKU_RELAY_BUILD_VERSION="${GITHUB_REF_NAME#v}"
           fi
+          version="${KUKU_RELAY_BUILD_VERSION:-$(tr -d '\r' < VERSION)}"
+          [[ "$version" =~ ^[0-9]+([.][0-9]+){3}$ ]] || exit 1
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           cargo build --release --locked --target ${{ matrix.target }}
           mkdir -p dist
           if [[ "${{ matrix.target }}" == *windows* ]]; then
@@ -142,7 +151,9 @@ jobs:
               echo "ERROR: dist/${{ matrix.asset }} is dynamically linked; expected static musl binary for Ubuntu 18.04/20.04/22.04+ compatibility!" >&2
               exit 1
             fi
-            "dist/${{ matrix.asset }}" --version
+            actual=$("dist/${{ matrix.asset }}" --version)
+            echo "$actual"
+            [[ "$actual" == "kuku-relay $version" ]]
           fi
           (
             cd dist
@@ -162,7 +173,7 @@ jobs:
           )
       - uses: actions/upload-artifact@v7
         with:
-          name: relay-bin-${{ matrix.asset }}
+          name: relay-bin-${{ matrix.asset }}-v${{ steps.build.outputs.version }}
           path: dist/*
           if-no-files-found: error
           retention-days: 14

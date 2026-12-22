@@ -20,6 +20,8 @@
 
 **本仓库自动打包**：推送到 `main`，或在 [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) 手动运行 `build`。在运行页 **Artifacts** 下载 `relay-bin-*`（Linux x64/ARM64、macOS Intel/Apple Silicon、Windows x64）或 `relay-cloudflare`（部署源码、Worker 编译产物），附 SHA-256 校验值，保留 14 天。普通构建不发布 Release、镜像，也不部署 Worker。`retag-latest` 是单独的镜像维护操作。
 
+[Sync upstream](https://github.com/youfak/kuku-relay/actions/workflows/sync-upstream.yml) 每 6 小时检查一次 `kukuvm/kuku-relay:main`，也可手动运行。无新提交时不重复构建；合并冲突、版本倒退或上游修改 Actions 配置时停止。成功合并后仅触发构建，下载包名带四段版本号，例如 `relay-cloudflare-v0.1.9.029`。已连接 Git 的 Cloudflare 项目按其部署设置独立触发。
+
 下文 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) 和容器镜像为上游正式发布。
 
 <p align="center">
