@@ -4,7 +4,16 @@
 
 ## 部署
 
-准备一个 Cloudflare 账号、Node.js 22.19+（推荐 24 LTS）和 npm。在仓库根目录执行：
+**从自动构建包开始**：登录 GitHub，进入 [CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml)，选择 `main` 上成功的构建，在 **Artifacts** 下载 `relay-cloudflare`。解压 GitHub 的 ZIP 后，在解压目录执行：
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf kuku-relay-cloudflare.tar.gz
+```
+
+macOS 可用 `shasum -a 256 -c SHA256SUMS`。Windows 可用 PowerShell 的 `Get-FileHash *.tar.gz` 与 `SHA256SUMS` 对照。`COMMIT` 记录源码提交；`worker-dist.tar.gz` 仅供检查编译结果，部署请使用含绑定配置和迁移记录的源码包。自动构建不含访问密钥，也不会自动发布到 Cloudflare。
+
+准备一个 Cloudflare 账号、Node.js 22.19+（推荐 24 LTS）和 npm。在源码包解压目录或仓库根目录执行：
 
 ```sh
 cd cloudflare

@@ -58,11 +58,23 @@ jobs:
           npm run check -- --outdir ../worker-dist
       - name: Package tracked deployment sources and compiled bundle
         run: |
+          set -euo pipefail
+          test -s worker-dist/index.js
           mkdir -p packages
           git archive --format=tar.gz -o packages/kuku-relay-cloudflare.tar.gz HEAD cloudflare LICENSE
           tar -czf packages/worker-dist.tar.gz -C worker-dist .
           cd packages
+          tar -tzf kuku-relay-cloudflare.tar.gz > sources.txt
+          for source in wrangler.jsonc package.json package-lock.json setup.js src/index.js; do
+            grep -Fxq "cloudflare/$source" sources.txt
+          done
+          if grep -E '(^|/)(node_modules|\.wrangler|\.dev\.vars[^/]*|\.env[^/]*|\.relay-secret\.json)(/|$)' sources.txt; then
+            echo "::error::Unexpected local files in the deployment archive"
+            exit 1
+          fi
+          printf '%s\n' "$GITHUB_SHA" > COMMIT
           sha256sum *.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v7
         if: github.event_name != 'pull_request'
         with:
