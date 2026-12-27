@@ -44,6 +44,39 @@ async fn concurrent_reservations_do_not_exceed_max_sessions() {
 }
 
 #[tokio::test]
+async fn udp_header_stays_active_until_the_last_worker_stops() {
+    let state = private_node(0);
+    let caps = || {
+        let header = state.cached_caps_header().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(header.as_bytes()).unwrap();
+        assert_eq!(value, state.capabilities());
+        value
+    };
+    assert_eq!(caps()["supports_udp_fast"], false);
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let worker = || {
+        spawn_udp_relay(
+            tokio::net::UdpSocket::from_std(udp.try_clone().unwrap()).unwrap(),
+            state.clone(),
+            rx.clone(),
+        )
+    };
+    let first = worker();
+    let second = worker();
+    assert_eq!(caps()["udp_port"], port);
+    first.abort();
+    let _ = first.await;
+    assert_eq!(caps()["udp_port"], port);
+    stop.send(true).unwrap();
+    second.await.unwrap();
+    assert_eq!(caps()["supports_stun_udp"], false);
+    assert!(caps().get("udp_port").is_none());
+}
+
+#[tokio::test]
 async fn drain_wakes_on_last_release_and_cannot_be_cleared_by_heartbeat() {
     let state = private_node(0);
     let slot = state.try_acquire_session().unwrap();

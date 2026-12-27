@@ -29,10 +29,32 @@ services:
       # Optional native WSS/TLS (auto-discovers fullchain.pem+privkey.pem / cert.pem+key.pem / tls.crt+tls.key
       # and hot-reloads every 30s on renewal without restarting):
       # RELAY_TLS_CERT_DIR: "/certs"
+      #
+      # Optional Reverse Proxy TLS (Traefik / Caddy / Nginx terminating HTTPS/WSS):
+      # Set RELAY_TRUST_PROXY=true and RELAY_PUBLIC_URL=wss://relay.example.com so startup logs
+      # and the kuku-relay://v1/... Import Code advertise the public wss:// domain.
+      # RELAY_TRUST_PROXY: "true"
+      # RELAY_PROXY_TLS: "true"
+      # RELAY_PUBLIC_URL: "wss://relay.example.com"
     volumes:
       - kuku-relay-state:/data
       # Mount host certificate folder read-only for native TLS (uncomment together with RELAY_TLS_CERT_DIR):
       # - ./certs:/certs:ro
+    #
+    # Optional Traefik Auto-TLS Labels (uncomment & adjust host, entrypoint, certresolver, and network):
+    # - Route the root Host(`relay.example.com`) — do NOT restrict the router rule to Path(`/healthz`),
+    #   otherwise /v1/relay/{id} WebSocket upgrades and /v1/self-hosted/* endpoints will 404.
+    # - Backend service scheme is plain `http` on port `17690` (TLS terminates at Traefik).
+    # - Enter `wss://relay.example.com` (no :17690) in the KuKu Remote client.
+    # - Keep the `17690/udp` port mapping published above so built-in STUN & P2P hole-punching keep working.
+    # labels:
+    #   - "traefik.enable=true"
+    #   - "traefik.http.routers.kuku-relay.rule=Host(`relay.example.com`)"
+    #   - "traefik.http.routers.kuku-relay.entrypoints=websecure"
+    #   - "traefik.http.routers.kuku-relay.tls=true"
+    #   - "traefik.http.routers.kuku-relay.tls.certresolver=letsencrypt"
+    #   - "traefik.http.services.kuku-relay.loadbalancer.scheme=http"
+    #   - "traefik.http.services.kuku-relay.loadbalancer.server.port=17690"
 
 volumes:
   kuku-relay-state:

@@ -106,11 +106,11 @@ jobs:
             target: aarch64-unknown-linux-musl
             asset: kuku-relay-linux-aarch64
             alias: ""
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             asset: kuku-relay-darwin-arm64
             alias: ""
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             asset: kuku-relay-darwin-x86_64
             alias: kuku-relay-darwin-x64

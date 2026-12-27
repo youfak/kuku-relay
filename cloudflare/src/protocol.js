@@ -44,9 +44,10 @@ export const capabilities = {
 
 // 与 lib.rs::split_substream_sid 一致：不符合子流语法的 ID 自身就是主会话。
 export function splitSession(sid) {
-  const i = sid.indexOf('__');
+  const i = sid.lastIndexOf('__');
   const tag = sid.slice(i + 2);
-  if (i <= 0 || tag.startsWith('_') || tag.includes('__') || !/^[a-zA-Z0-9_-]{1,32}$/.test(tag)) {
+  if (i <= 0 || sid.startsWith('__') || sid[i - 1] === '_' ||
+      tag.startsWith('_') || !/^[a-zA-Z0-9_-]{1,32}$/.test(tag)) {
     return { base: sid, lane: '' };
   }
   return { base: sid.slice(0, i), lane: tag };

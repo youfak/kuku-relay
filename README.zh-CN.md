@@ -123,6 +123,35 @@ docker compose down -v
 
 > **原生 TLS 与证书自动热重载**：如需直接由 `kuku-relay` 启用 `wss://`（无需额外反代），只需将域名证书放入宿主机目录（支持 `fullchain.pem + privkey.pem`、`cert.pem + key.pem`、`tls.crt + tls.key` 等），并在 `docker-compose.yml` 取消 `- ./certs:/certs:ro` 与 `RELAY_TLS_CERT_DIR: "/certs"` 注释（或执行 `docker-start.sh --tls-cert-dir /etc/letsencrypt/live/<域名>`）。`kuku-relay` 会每 30 秒自动检测证书变更并零中断热更新，无需重启容器！
 >
+> **Traefik 自动 TLS 反代部署**：若使用 Traefik 在前置层终结 HTTPS/WSS，请务必将路由规则设置为根域名 ``Host(`relay.example.com`)``（**切勿**限制为 ``Path(`/healthz`)``，否则 `/v1/relay/{id}` WebSocket 升级与 `/v1/self-hosted/*` 接口会返回 404）；后端服务协议使用明文 `http`、端口 `17690`；同时设置 `RELAY_TRUST_PROXY=true` 与 `RELAY_PUBLIC_URL=wss://relay.example.com`（可选 `RELAY_PROXY_TLS=true`），保留 `17690/udp` 端口映射以维持内置 STUN/P2P 打洞能力，并在 KuKu 远程客户端中填写 **`wss://relay.example.com`**：
+>
+> ```yaml
+> services:
+>   kuku-relay:
+>     image: ghcr.io/kukuvm/kuku-relay:latest
+>     restart: unless-stopped
+>     ports:
+>       - "17690:17690/udp" # 内置 STUN 与 P2P 打洞需要放行 UDP
+>     environment:
+>       RELAY_HOST: "0.0.0.0"
+>       RELAY_PORT: "17690"
+>       RELAY_MODE: "self-hosted"
+>       KUKU_RELAY_KEY: "${KUKU_RELAY_KEY:?请先设置私有中继密钥}"
+>       RELAY_TRUST_PROXY: "true"
+>       RELAY_PROXY_TLS: "true"
+>       RELAY_PUBLIC_URL: "wss://relay.example.com"
+>     labels:
+>       - "traefik.enable=true"
+>       - "traefik.http.routers.kuku-relay.rule=Host(`relay.example.com`)"
+>       - "traefik.http.routers.kuku-relay.entrypoints=websecure"
+>       - "traefik.http.routers.kuku-relay.tls=true"
+>       - "traefik.http.routers.kuku-relay.tls.certresolver=letsencrypt"
+>       - "traefik.http.services.kuku-relay.loadbalancer.scheme=http"
+>       - "traefik.http.services.kuku-relay.loadbalancer.server.port=17690"
+>     networks:
+>       - traefik
+> ```
+>
 > 若在拉取 `ghcr.io/kukuvm/kuku-relay:latest` 时遇到 `unauthorized`（或本地存在过期 GHCR 凭证），请先尝试 `docker logout ghcr.io`，或直接使用上方 `scripts/docker-start.sh`（会自动降级为基于 SHA-256 校验静态二进制构建本地镜像，无需登录即可启动）。
 
 ---
@@ -204,6 +233,8 @@ sudo userdel kuku-relay 2>/dev/null || true
 | `--auto-update[=BOOL]` / `RELAY_AUTO_UPDATE` | 社区贡献模式双重签名自动更新开关（私有自建模式恒为 `false`） | `true`（贡献模式）/ `false`（自建模式） |
 | `--no-auto-update` | 本地硬锁定关闭自动更新（`local_auto_update_locked_off = true`，忽略云端开关） | `false` |
 | `--public-ip` / `RELAY_PUBLIC_IP` | 启动信息中显示的公网 IP 或域名 | 自动探测本机出口 IP |
+| `--public-url` / `RELAY_PUBLIC_URL` | 反向代理终结 TLS 时在启动信息与 `Import Code` 中输出的公网 `ws://` 或 `wss://` 地址（如 `wss://relay.example.com`） | 未设置 |
+| `--proxy-tls` / `RELAY_PROXY_TLS` | 声明 TLS 由 Traefik/Caddy/Nginx 等反向代理终结 | `false` |
 | `--pubkey` / `KUKU_RELAY_PUBKEY` | 可选 64 位十六进制 Ed25519 公钥指纹 | 未设置 |
 | `--max-sessions` / `RELAY_MAX_SESSIONS` | 可选最大并发会话上限（`0` 表示无限制） | `0`（无限制） |
 | `--max-connections` / `RELAY_MAX_CONNECTIONS` | TCP 连接上限，包含升级后的 WebSocket | `0`（无限制） |

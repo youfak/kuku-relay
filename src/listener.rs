@@ -170,8 +170,13 @@ async fn serve_connection(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(15));
-    builder.http2().max_concurrent_streams(128u32);
+        .header_read_timeout(Duration::from_secs(10));
+    builder
+        .http2()
+        .max_concurrent_streams(128u32)
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Duration::from_secs(20))
+        .keep_alive_timeout(Duration::from_secs(10));
     let mut first = [0u8; 1];
     if !matches!(
         timeout(Duration::from_secs(5), stream.tcp.peek(&mut first)).await,

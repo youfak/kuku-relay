@@ -123,6 +123,35 @@ docker compose down -v
 
 > **Native TLS & Zero-Downtime Certificate Hot-Reload**: To enable `wss://` directly on `kuku-relay` without a reverse proxy, place your domain certificate & key in a directory (supports `fullchain.pem + privkey.pem`, `cert.pem + key.pem`, `tls.crt + tls.key`, etc.) and uncomment `- ./certs:/certs:ro` + `RELAY_TLS_CERT_DIR: "/certs"` in `docker-compose.yml` (or pass `--tls-cert-dir /etc/letsencrypt/live/<domain>` to `docker-start.sh` / `install.sh`). `kuku-relay` checks for certificate updates every 30s and hot-reloads without dropping active connections!
 >
+> **Traefik Auto-TLS Reverse Proxy**: If Traefik terminates HTTPS/WSS in front of `kuku-relay`, route the **root** ``Host(`relay.example.com`)`` (do **NOT** restrict the rule to `/healthz`, or WebSocket relay routes `/v1/relay/{id}` and `/v1/self-hosted/*` will fail), point the Traefik backend service to plain `http` on port `17690`, set `RELAY_TRUST_PROXY=true` and `RELAY_PUBLIC_URL=wss://relay.example.com` (optional `RELAY_PROXY_TLS=true`), keep `17690/udp` published for STUN/P2P hole-punching, and enter **`wss://relay.example.com`** in KuKu Remote:
+>
+> ```yaml
+> services:
+>   kuku-relay:
+>     image: ghcr.io/kukuvm/kuku-relay:latest
+>     restart: unless-stopped
+>     ports:
+>       - "17690:17690/udp" # Required for built-in STUN & P2P hole-punching
+>     environment:
+>       RELAY_HOST: "0.0.0.0"
+>       RELAY_PORT: "17690"
+>       RELAY_MODE: "self-hosted"
+>       KUKU_RELAY_KEY: "${KUKU_RELAY_KEY:?Set a private KUKU_RELAY_KEY before starting}"
+>       RELAY_TRUST_PROXY: "true"
+>       RELAY_PROXY_TLS: "true"
+>       RELAY_PUBLIC_URL: "wss://relay.example.com"
+>     labels:
+>       - "traefik.enable=true"
+>       - "traefik.http.routers.kuku-relay.rule=Host(`relay.example.com`)"
+>       - "traefik.http.routers.kuku-relay.entrypoints=websecure"
+>       - "traefik.http.routers.kuku-relay.tls=true"
+>       - "traefik.http.routers.kuku-relay.tls.certresolver=letsencrypt"
+>       - "traefik.http.services.kuku-relay.loadbalancer.scheme=http"
+>       - "traefik.http.services.kuku-relay.loadbalancer.server.port=17690"
+>     networks:
+>       - traefik
+> ```
+>
 > If `docker pull ghcr.io/kukuvm/kuku-relay:latest` fails with `unauthorized` (e.g. stale local GHCR credentials or private package permissions), run `docker logout ghcr.io` or use `scripts/docker-start.sh` above, which automatically falls back to building a runtime image from the SHA-256 verified static release binary.
 
 ---
@@ -205,6 +234,8 @@ sudo userdel kuku-relay 2>/dev/null || true
 | `--auto-update[=BOOL]` / `RELAY_AUTO_UPDATE` | Enable or disable dual-signed auto-update in Contributed Mode (`false` in Self-Hosted Mode) | `true` (Contributed) / `false` (Self-Hosted) |
 | `--no-auto-update` | Permanently lock auto-update OFF locally (`local_auto_update_locked_off = true`) | `false` |
 | `--public-ip` / `RELAY_PUBLIC_IP` | Public IP or domain shown in startup summary | Auto-detected outbound IP |
+| `--public-url` / `RELAY_PUBLIC_URL` | Public `ws://` or `wss://` URL shown in banner & `Import Code` behind TLS proxies (e.g. `wss://relay.example.com`) | Unset |
+| `--proxy-tls` / `RELAY_PROXY_TLS` | Indicate TLS terminates at a reverse proxy (Traefik/Caddy/Nginx) | `false` |
 | `--pubkey` / `KUKU_RELAY_PUBKEY` | Optional 64-hex Ed25519 public key fingerprint | Unset |
 | `--max-sessions` / `RELAY_MAX_SESSIONS` | Optional concurrent session ceiling (`0` = unlimited) | `0` (Unlimited) |
 | `--max-connections` / `RELAY_MAX_CONNECTIONS` | Live TCP socket limit, including upgraded WebSockets | `0` (Unlimited) |

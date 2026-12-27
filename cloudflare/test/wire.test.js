@@ -1,8 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { splitSession } from '../src/protocol.js';
 import { decodeBatch, encodeFrame, EOF, Uplink } from '../src/wire.js';
 
 const data = (...bytes) => Uint8Array.of(...bytes).buffer;
+
+test('与 Rust 的子流分隔规则一致，保留主会话中的双下划线', () => {
+  for (const sid of ['__leading__audio', 'sess___triple', 'trailing__', 'sid__' + 'x'.repeat(33)]) {
+    assert.deepEqual(splitSession(sid), { base: sid, lane: '' });
+  }
+  assert.deepEqual(splitSession('room__prod__media'), { base: 'room__prod', lane: 'media' });
+  assert.deepEqual(splitSession('room__prod__plg_files'), { base: 'room__prod', lane: 'plg_files' });
+});
 
 test('KRP-HTTP 使用小端 u64 序号和 u32 长度，控制帧默认全零字段', () => {
   const wire = encodeFrame(1, 0xfedcba9876543210n, Uint8Array.of(0x7f, 0xaa).buffer);

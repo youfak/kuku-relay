@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use kuku_relay::{
     ContributedRelayConfig, PROTOCOL_VERSION, RelayConfig, RelayState, StartupUpdateAction,
-    bind_random_high_port_sync, bind_tuned_addr_str_sync, bind_tuned_udp_socket,
+    bind_random_high_port_sync, bind_tuned_addr_str_sync,
     build_relay_quick_import_code, build_router, detect_primary_local_ip, enroll_contributed_node,
     evaluate_startup_pending_update, generate_access_key, generate_ed25519_keypair,
     load_contributed_credentials, relay_build_version, save_contributed_credentials,
-    ListenerOptions, serve_relay_listener, spawn_contributed_cloud_workers, spawn_udp_relay,
+    ListenerOptions, serve_relay_listener, spawn_contributed_cloud_workers, spawn_udp_relay_workers,
     validate_access_key,
 };
 
@@ -286,27 +286,111 @@ async fn shutdown_signal() {
     eprintln!("kuku-relay shutting down gracefully...");
 }
 
-fn print_startup_banner(
-    bind_addr: SocketAddr,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublicEndpoints {
+    ws_scheme: &'static str,
+    http_scheme: &'static str,
+    ws_url: String,
+    health_url: String,
+    http_url: String,
+    host_port: String,
+    external_port: u16,
+    using_public_url: bool,
+    proxy_tls: bool,
+}
+
+fn resolve_public_endpoints(
+    listen_port: u16,
     public_host: &str,
     public_port_override: Option<u16>,
-    visible_key: Option<&str>,
-    state: &RelayState,
-) {
-    let tls_enabled = state.is_tls_enabled();
-    let max_sessions = state.config.max_sessions;
-    let pubkey_hex = state.config.server_pubkey_hex.as_deref();
-    let udp_status = if state.udp_enabled() { " + KRP-UDP" } else { "" };
-    let listen_port = bind_addr.port();
+    public_url_override: Option<&str>,
+    tls_enabled: bool,
+    proxy_tls: bool,
+) -> Result<PublicEndpoints, String> {
+    if let Some(raw_url) = public_url_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let trimmed = raw_url.trim_end_matches('/');
+        // 公网地址会进入启动日志，不接受用户凭证、查询参数或片段，错误也不回显输入。
+        let (is_tls, rest) = match trimmed.split_once("://") {
+            Some(("wss" | "https", rest)) => (true, rest),
+            Some(("ws" | "http", rest)) => (false, rest),
+            _ => {
+                return Err(
+                    "invalid RELAY_PUBLIC_URL: expected wss://, https://, ws:// or http://".into(),
+                );
+            }
+        };
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let suffix = &rest[authority_end..];
+        if authority.is_empty()
+            || authority.contains('@')
+            || rest.contains(['?', '#', '\\'])
+            || rest.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(
+                "invalid RELAY_PUBLIC_URL: expected public host, optional port and path only".into(),
+            );
+        }
+        let parsed_port = reqwest::Url::parse(trimmed)
+            .ok()
+            .and_then(|url| url.port_or_known_default())
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "invalid RELAY_PUBLIC_URL: malformed host or port".to_owned())?;
+        let ws_scheme = if is_tls { "wss" } else { "ws" };
+        let http_scheme = if is_tls { "https" } else { "http" };
+        return Ok(PublicEndpoints {
+            ws_scheme,
+            http_scheme,
+            ws_url: format!("{ws_scheme}://{authority}{suffix}"),
+            http_url: format!("{http_scheme}://{authority}{suffix}"),
+            health_url: format!("{http_scheme}://{authority}/healthz"),
+            host_port: authority.to_owned(),
+            external_port: parsed_port,
+            using_public_url: true,
+            proxy_tls: is_tls && !tls_enabled,
+        });
+    }
+
+    let effective_tls = tls_enabled || proxy_tls;
+    let ws_scheme = if effective_tls { "wss" } else { "ws" };
+    let http_scheme = if effective_tls { "https" } else { "http" };
     let external_port = public_port_override.filter(|&p| p > 0).unwrap_or(listen_port);
     let display_ip = match public_host.trim() {
         "" | "0.0.0.0" | "::" => detect_primary_local_ip(),
         other => other.to_owned(),
     };
-    let ws_scheme = if tls_enabled { "wss" } else { "ws" };
-    let http_scheme = if tls_enabled { "https" } else { "http" };
-    let ws_url = format!("{ws_scheme}://{display_ip}:{external_port}");
-    let https_endpoint = format!("{http_scheme}://{display_ip}:{external_port}");
+    let host_port = format!("{display_ip}:{external_port}");
+    let default_port = if effective_tls { 443 } else { 80 };
+    let url_authority = if external_port == default_port {
+        display_ip
+    } else {
+        host_port.clone()
+    };
+    Ok(PublicEndpoints {
+        ws_scheme,
+        http_scheme,
+        ws_url: format!("{ws_scheme}://{url_authority}"),
+        http_url: format!("{http_scheme}://{url_authority}"),
+        health_url: format!("{http_scheme}://{url_authority}/healthz"),
+        host_port,
+        external_port,
+        using_public_url: false,
+        proxy_tls: proxy_tls && !tls_enabled,
+    })
+}
+
+fn print_startup_banner(
+    bind_addr: SocketAddr,
+    endpoints: &PublicEndpoints,
+    visible_key: Option<&str>,
+    state: &RelayState,
+) {
+    let tls_enabled = state.is_tls_enabled();
+    let trust_proxy = state.config.trust_proxy;
+    let max_sessions = state.config.max_sessions;
+    let pubkey_hex = state.config.server_pubkey_hex.as_deref();
+    let udp_status = if state.udp_enabled() { " + KRP-UDP" } else { "" };
+    let listen_port = bind_addr.port();
     let sessions_label = if max_sessions == 0 {
         "Unlimited".to_owned()
     } else {
@@ -320,28 +404,36 @@ fn print_startup_banner(
     println!();
     println!(
         "  Status          : Running (Dual-Channel {}/{} + KRP-HTTP v1{udp_status})",
-        ws_scheme.to_ascii_uppercase(),
-        http_scheme.to_ascii_uppercase()
+        endpoints.ws_scheme.to_ascii_uppercase(),
+        endpoints.http_scheme.to_ascii_uppercase()
     );
     println!("  Protocol        : v{PROTOCOL_VERSION} (End-to-End Encrypted X25519 + ChaCha20-Poly1305)");
     println!("  Listen Address  : {bind_addr}");
     println!("  Session Limit   : {sessions_label}");
-    if external_port != listen_port {
-        println!("  NAT Port Map    : {display_ip}:{external_port} -> {bind_addr}");
+    if endpoints.proxy_tls {
+        println!(
+            "  TLS Mode        : Terminated by reverse proxy (backend HTTP/WS on :{listen_port})"
+        );
+    }
+    if !endpoints.using_public_url && endpoints.external_port != listen_port {
+        println!("  NAT Port Map    : {} -> {bind_addr}", endpoints.host_port);
     }
     println!();
     println!("------------------------------------------------------------------------");
     println!("  Client Configuration");
     println!("------------------------------------------------------------------------");
     println!();
-    println!("  WS/WSS URL      : {ws_url}");
-    println!("  HTTP/HTTPS URL  : {https_endpoint}  (Web Remote HTTPS Tunnel Mode)");
-    println!("  Host:Port       : {display_ip}:{external_port}");
+    println!("  WS/WSS URL      : {}", endpoints.ws_url);
+    println!(
+        "  HTTP/HTTPS URL  : {}  (Web Remote HTTPS Tunnel Mode)",
+        endpoints.http_url
+    );
+    println!("  Host:Port       : {}", endpoints.host_port);
     if let Some(pk) = pubkey_hex {
         println!("  Public Key      : {pk}");
     }
     if let Some(key) = visible_key {
-        let import_code = build_relay_quick_import_code(None, &ws_url, key, pubkey_hex);
+        let import_code = build_relay_quick_import_code(None, &endpoints.ws_url, key, pubkey_hex);
         println!("  Access Key      : {key}");
         println!("  Import Code     : {import_code}");
         println!("                    (Copy & paste directly into KuKu Remote -> Import Relay Code)");
@@ -349,7 +441,13 @@ fn print_startup_banner(
         println!("  Credentials     : hidden (non-interactive output)");
     }
     println!();
-    println!("  Health Check    : {https_endpoint}/healthz");
+    println!("  Health Check    : {}", endpoints.health_url);
+    if trust_proxy && !tls_enabled && !endpoints.proxy_tls && !endpoints.using_public_url {
+        println!();
+        println!(
+            "  Reverse Proxy   : Behind Traefik/Caddy/Nginx TLS? Set RELAY_PUBLIC_URL=wss://<domain>"
+        );
+    }
     println!();
     println!("========================================================================");
     println!();
@@ -357,8 +455,7 @@ fn print_startup_banner(
 
 fn print_contributed_startup_banner(
     bind_addr: SocketAddr,
-    public_host: &str,
-    public_port_override: Option<u16>,
+    endpoints: &PublicEndpoints,
     contrib: &ContributedRelayConfig,
     max_sessions: usize,
     state: &RelayState,
@@ -366,13 +463,6 @@ fn print_contributed_startup_banner(
     let tls_enabled = state.is_tls_enabled();
     let auto_update_enabled = state.effective_auto_update_enabled();
     let local_locked_off = state.local_auto_update_locked_off;
-    let listen_port = bind_addr.port();
-    let external_port = public_port_override.filter(|&p| p > 0).unwrap_or(listen_port);
-    let display_ip = match public_host.trim() {
-        "" | "0.0.0.0" | "::" => detect_primary_local_ip(),
-        other => other.to_owned(),
-    };
-    let http_scheme = if tls_enabled { "https" } else { "http" };
     let sessions_label = if max_sessions == 0 {
         "Unlimited".to_owned()
     } else {
@@ -397,19 +487,27 @@ fn print_contributed_startup_banner(
     println!("  Mode            : Open-Source Community Contributed Node");
     println!("  Auto-Update     : {auto_update_label}");
     println!("  Node ID         : {}", contrib.node_id);
-    println!("  Listen Address  : {bind_addr} (Public: {display_ip}:{external_port})");
+    println!(
+        "  Listen Address  : {bind_addr} (Public: {})",
+        endpoints.host_port
+    );
     println!(
         "  HTTPS / Web     : {}",
         if tls_enabled {
-            format!("Enabled (wss://{display_ip}:{external_port} & https://{display_ip}:{external_port})")
+            format!("Enabled ({} & {})", endpoints.ws_url, endpoints.http_url)
+        } else if endpoints.proxy_tls {
+            format!(
+                "Reverse Proxy TLS ({} & {})",
+                endpoints.ws_url, endpoints.http_url
+            )
         } else {
-            "Plain WS/HTTP (set --tls-cert/--tls-key or reverse proxy for Web Remote HTTPS)".to_owned()
+            "Plain WS/HTTP (set --tls-cert/--tls-key, RELAY_PUBLIC_URL=wss://<domain>, or reverse proxy for Web Remote HTTPS)".to_owned()
         }
     );
     println!("  Max Bandwidth   : {} Mbps", contrib.max_bandwidth_mbps);
     println!("  Session Limit   : {sessions_label}");
     println!("  Heartbeat       : configured");
-    println!("  Health Check    : {http_scheme}://{display_ip}:{external_port}/healthz");
+    println!("  Health Check    : {}", endpoints.health_url);
     println!();
     println!("========================================================================");
     println!();
@@ -469,6 +567,8 @@ async fn main() {
                --auto-update[=BOOL]     Enable/disable Contributed Mode dual-signed auto-update (or RELAY_AUTO_UPDATE=true|false)\n  \
                --no-auto-update         Lock auto-update OFF locally (ignores Cloud heartbeat auto-update toggle)\n  \
                --public-ip <HOST>       Public IP or domain displayed in connection summary (or RELAY_PUBLIC_IP)\n  \
+               --public-url <URL>       Public ws:// or wss:// URL shown in banner & Import Code behind TLS proxies (or RELAY_PUBLIC_URL)\n  \
+               --proxy-tls              Indicate TLS is terminated by a reverse proxy like Traefik/Caddy/Nginx (or RELAY_PROXY_TLS=true)\n  \
                --pubkey <HEX>           Optional 64-hex Ed25519 public key fingerprint (or KUKU_RELAY_PUBKEY)\n  \
                --max-sessions <N>       Optional concurrent session ceiling (0 = unlimited, default: 0)\n  \
                --max-connections <N>    Maximum live TCP sockets including upgraded WS (default: 0 = unlimited)\n  \
@@ -634,8 +734,17 @@ async fn main() {
 
     let trust_proxy = has_flag(&args, "--trust-proxy")
         || non_empty_env("RELAY_TRUST_PROXY")
-            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .and_then(|v| parse_bool_token(&v))
             .unwrap_or(false);
+
+    let proxy_tls = has_flag(&args, "--proxy-tls")
+        || non_empty_env("RELAY_PROXY_TLS")
+            .and_then(|v| parse_bool_token(&v))
+            .unwrap_or(false);
+
+    let public_url_override = cli_flag(&args, "--public-url")
+        .map(str::to_owned)
+        .or_else(|| non_empty_env("RELAY_PUBLIC_URL"));
 
     let public_ip = cli_flag(&args, "--public-ip")
         .map(str::to_owned)
@@ -805,15 +914,25 @@ async fn main() {
         eprintln!("FATAL: --tls-only requires a TLS certificate and private key");
         std::process::exit(1);
     }
+    let endpoints = resolve_public_endpoints(
+        local_addr.port(),
+        &public_ip,
+        public_port_override,
+        public_url_override.as_deref(),
+        state.is_tls_enabled(),
+        proxy_tls,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("FATAL: {e}");
+        std::process::exit(1);
+    });
+
     // 先启动 UDP 再上报，避免第一次心跳宣告错误能力。
     let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
-    let udp_handle = match bind_tuned_udp_socket(local_addr) {
-        Ok(udp) => Some(spawn_udp_relay(udp, std::sync::Arc::clone(&state), udp_stop_rx)),
-        Err(err) => {
-            eprintln!("WARN: UDP bind failed on {local_addr}: {err}; UDP relay and STUN disabled, TCP relay remains available.");
-            None
-        }
-    };
+    let udp_handles = spawn_udp_relay_workers(local_addr, std::sync::Arc::clone(&state), udp_stop_rx);
+    if udp_handles.is_empty() {
+        eprintln!("WARN: UDP bind failed on {local_addr}; UDP relay and STUN disabled, TCP relay remains available.");
+    }
 
     if contributed_cfg_opt.is_some() {
         spawn_contributed_cloud_workers(std::sync::Arc::clone(&state), local_addr.port());
@@ -831,8 +950,7 @@ async fn main() {
     if let Some(ref contrib) = contributed_cfg_opt {
         print_contributed_startup_banner(
             local_addr,
-            &public_ip,
-            public_port_override,
+            &endpoints,
             contrib,
             max_sessions,
             &state,
@@ -840,8 +958,7 @@ async fn main() {
     } else if let Some(ref access_key) = access_key_opt {
         print_startup_banner(
             local_addr,
-            &public_ip,
-            public_port_override,
+            &endpoints,
             show_secrets.then_some(access_key),
             &state,
         );
@@ -863,7 +980,7 @@ async fn main() {
     })
     .await
     .expect("kuku-relay server error");
-    if let Some(uh) = udp_handle {
+    for uh in udp_handles {
         let _ = uh.await;
     }
     if let Some(th) = tls_watcher_handle {
@@ -1065,5 +1182,92 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn public_endpoints_support_reverse_proxy_tls_and_public_url() {
+        // Traefik / Caddy / Nginx TLS termination with RELAY_PUBLIC_URL (no explicit port)
+        let ep = resolve_public_endpoints(
+            17690,
+            "",
+            None,
+            Some("wss://relay.example.com/"),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ep.ws_scheme, "wss");
+        assert_eq!(ep.http_scheme, "https");
+        assert_eq!(ep.ws_url, "wss://relay.example.com");
+        assert_eq!(ep.http_url, "https://relay.example.com");
+        assert_eq!(ep.health_url, "https://relay.example.com/healthz");
+        assert_eq!(ep.host_port, "relay.example.com");
+        assert_eq!(ep.external_port, 443);
+        assert!(ep.using_public_url);
+        assert!(ep.proxy_tls);
+
+        // https:// alias normalizes WS URL to wss:// and keeps custom port
+        let ep_custom = resolve_public_endpoints(
+            17690,
+            "",
+            None,
+            Some("https://relay.example.com:8443/sub"),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ep_custom.ws_url, "wss://relay.example.com:8443/sub");
+        assert_eq!(ep_custom.http_url, "https://relay.example.com:8443/sub");
+        assert_eq!(ep_custom.health_url, "https://relay.example.com:8443/healthz");
+        assert_eq!(ep_custom.external_port, 8443);
+
+        // RELAY_PROXY_TLS=true without RELAY_PUBLIC_URL omits default :443
+        let ep_proxy = resolve_public_endpoints(
+            17690,
+            "relay.example.com",
+            Some(443),
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ep_proxy.ws_url, "wss://relay.example.com");
+        assert_eq!(ep_proxy.http_url, "https://relay.example.com");
+        assert_eq!(ep_proxy.health_url, "https://relay.example.com/healthz");
+        assert_eq!(ep_proxy.host_port, "relay.example.com:443");
+        assert!(ep_proxy.proxy_tls);
+
+        // Invalid IPv6 / missing scheme are rejected loudly
+        assert!(
+            resolve_public_endpoints(17690, "", None, Some("relay.example.com"), false, false)
+                .is_err()
+        );
+        assert!(
+            resolve_public_endpoints(17690, "", None, Some("wss://[::1:8443"), false, false)
+                .is_err()
+        );
+
+        // IPv6 URL with custom port works cleanly
+        let ep_v6 =
+            resolve_public_endpoints(17690, "", None, Some("wss://[2001:db8::1]:9443"), false, false)
+                .unwrap();
+        assert_eq!(ep_v6.ws_url, "wss://[2001:db8::1]:9443");
+        assert_eq!(ep_v6.external_port, 9443);
+        assert_eq!(ep_v6.health_url, "https://[2001:db8::1]:9443/healthz");
+    }
+
+    #[test]
+    fn public_endpoints_never_echo_credentials_in_startup_errors() {
+        for url in [
+            "wss://user:private-value@relay.example.com/",
+            "wss://relay.example.com?token=private-value",
+            "https://relay.example.com/#private-value",
+            "wss://relay.example.com:private-value",
+            "ftp://private-value",
+        ] {
+            let error = resolve_public_endpoints(17690, "", None, Some(url), false, false)
+                .unwrap_err();
+            assert!(!error.contains("private-value"));
+        }
     }
 }
