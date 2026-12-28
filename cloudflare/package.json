@@ -19,6 +19,7 @@
     "setup": "node setup.js init",
     "stun": "node stun.js",
     "deploy": "node deploy.js",
+    "deploy:admin": "node deploy.js --require-admin",
     "deploy:local": "node deploy.js --local-key",
     "import-code": "node setup.js import"
   },

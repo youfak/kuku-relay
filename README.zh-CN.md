@@ -12,7 +12,7 @@
 
 **可选管理面板**：为 Cloudflare Worker 单独添加运行时 Secret `KUKU_ADMIN_KEY`，打开 `/admin` 查看实时流量、在线设备、请求预算估算及审计记录，执行连接诊断，支持可选 TOTP、短期管理会话、设备公钥绑定、有效期、轮换过渡、限速、并发和主动撤销。切换白名单前请先为两端分别授权。[启用步骤与统计口径](./cloudflare/README.md#节点管理面板)。
 
-**已连接 Git 仓库？** 使用运行时 **Secret**，不要用普通变量。将原先的直接 Wrangler 命令切换到带密钥类型预检的部署脚本，见[已有仓库和旧节点升级](./cloudflare/README.md#已有仓库和旧节点升级)。
+**已连接 Git 仓库？** 使用运行时 **Secret**，不要用普通变量。管理节点在新版代码上线后将构建根目录设为 `cloudflare`，部署命令使用 `npm run deploy:admin -- --name 你的Worker名`，启用二次验证时再追加 `--require-totp`。上传前缺密钥即停止，发布后再次核对。见[已有仓库和旧节点升级](./cloudflare/README.md#已有仓库和旧节点升级)。
 
 面向 **KuKu 远程（KuKu Remote）** 与 **KuKu 模拟器（KuKuVM）** 的开源高并发双通道自建中继与节点发现服务端。
 

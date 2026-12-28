@@ -7,7 +7,36 @@ import { relayKeyBytes } from './src/protocol.js';
 
 const keyFile = '.relay-secret.json';
 const secret = 'KUKU_RELAY_KEY';
+const admin = 'KUKU_ADMIN_KEY';
+const totp = 'KUKU_ADMIN_TOTP_SECRET';
 const fail = message => ({ ok: false, message });
+
+// secret list 仅列出 Secret，不能据此判断后台普通文本变量是否存在。
+// 只取白名单内的名称和类型，任何异常都不把 CLI 原始输出传到构建日志。
+function inspectSecrets(run, target, required) {
+  let items;
+  try {
+    const result = run(['secret', 'list', '--format', 'json', ...target]);
+    if (result.status === 0) items = JSON.parse(result.stdout);
+  } catch { /* 统一脱敏 */ }
+  if (!Array.isArray(items)) {
+    return fail('未能查询运行时 Secret。请检查 Worker 名称、账号和读取权限。');
+  }
+  const found = new Set();
+  for (const item of items) {
+    if (![secret, admin, totp].includes(item?.name)) continue;
+    if (item.type !== 'secret_text') return fail(item.name + ' 必须是运行时 Secret。');
+    found.add(item.name);
+  }
+  const needed = new Set(required);
+  if (found.has(totp)) needed.add(admin);
+  const missing = [...needed].filter(name => !found.has(name));
+  if (missing.length) {
+    return fail('缺少运行时 Secret：' + missing.join('、') +
+      '。请在目标 Worker 的生产环境 → 设置 → 运行时变量和密钥中添加 Secret，不要填写构建变量或普通文本。');
+  }
+  return { ok: true, found };
+}
 
 function wrangler(args) {
   let cli;
@@ -58,10 +87,12 @@ export function deploy(args, {
       name: { type: 'string' },
       'dry-run': { type: 'boolean' },
       'local-key': { type: 'boolean' },
+      'require-admin': { type: 'boolean' },
+      'require-totp': { type: 'boolean' },
       outdir: { type: 'string' },
     } }).values;
   } catch {
-    return fail('支持的参数：--name <Worker 名称>、--dry-run、--outdir <目录>、--local-key。');
+    return fail('支持的参数：--name <Worker 名称>、--dry-run、--outdir <目录>、--require-admin、--require-totp、--local-key。');
   }
 
   const name = opts.name ?? ciName;
@@ -70,6 +101,12 @@ export function deploy(args, {
     return fail('请检查 Worker 名称，使用小写字母、数字、连字符。');
   }
   const target = name ? ['--name', name] : [];
+  const required = new Set([secret]);
+  if (opts['require-admin'] || opts['require-totp']) required.add(admin);
+  if (opts['require-totp']) required.add(totp);
+  if (opts['local-key'] && required.has(admin)) {
+    return fail('管理模式不能与 --local-key 同时使用。请使用已配置运行时 Secret 的 Worker。');
+  }
   const command = ['deploy', '--keep-vars', ...target];
   // --keep-vars 会保留上次部署的值；缺少构建信息时明确重置，避免误报旧版本。
   const release = /^\d{1,8}(?:\.\d{1,8}){2,3}$/.test(relayVersion) ? relayVersion : 'unknown';
@@ -83,22 +120,13 @@ export function deploy(args, {
     }
     command.push('--secrets-file', keyFile);
   } else if (!opts['dry-run']) {
-    // secrets.required 只指定绑定名；先核实类型，避免部署继承错误的明文变量。
-    const list = run(['secret', 'list', '--format', 'json', ...target]);
-    let items;
-    try {
-      if (list.status === 0) items = JSON.parse(list.stdout);
-    } catch { /* 不回显 CLI 返回内容 */ }
-    if (!Array.isArray(items)) {
-      return fail('未能检查 Worker 的 Secret，部署已停止。请核对目标名称、账号授权和读取权限。新建节点请用部署按钮填写 Secret，或使用 npm run deploy:local。');
-    }
-    if (!items.some(item => item?.name === secret && item.type === 'secret_text')) {
-      return fail('缺少运行时 Secret：KUKU_RELAY_KEY。请在 Worker → 设置 → 运行时变量和密钥中选择 Secret 并设置新随机密钥，再重试。普通文本变量和构建变量不适用。');
-    }
-    if (items.some(item => ['KUKU_ADMIN_KEY', 'KUKU_ADMIN_TOTP_SECRET'].includes(item?.name) && item.type !== 'secret_text')) {
-      return fail('管理员密钥和 TOTP 种子必须使用 Secret 类型。');
-    }
+    const before = inspectSecrets(run, target, required);
+    if (!before.ok) return fail('已在上传前停止。' + before.message);
+    for (const name of before.found) required.add(name);
   }
+  // 独立的非敏感标志随 --keep-vars 保留，不将密钥内容传入 --var。
+  if (required.has(admin)) command.push('--var', 'KUKU_REQUIRE_ADMIN:1');
+  if (required.has(totp)) command.push('--var', 'KUKU_REQUIRE_TOTP:1');
 
   const result = run(command);
   if (result.status !== 0) {
@@ -110,10 +138,17 @@ export function deploy(args, {
   if (!version) {
     return fail('未检测到已发布的版本 ID。请先查看 Cloudflare 部署记录，确认是否已上线。');
   }
+  let summary = '';
+  if (!opts['local-key']) {
+    const after = inspectSecrets(run, target, required);
+    if (!after.ok) return fail('版本 ' + version + ' 已发布，但 Secret 复核失败。' + after.message);
+    summary = '\n已复核运行时 Secret：' + [...after.found].join('、');
+    if (!after.found.has(admin)) summary += '\n未检测到 KUKU_ADMIN_KEY Secret。管理节点请使用 deploy:admin。';
+  }
   // 仅显示独占一行的标准 workers.dev 地址，绝不拼接查询参数或原始构建日志。
   const url = result.stdout.match(/^[ \t]*(https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev)\/?[ \t]*\r?$/im)?.[1];
   const next = url ? '首页：' + url + '/\n健康检查：' + url + '/healthz' : '请打开自己的 Worker 首页和 /healthz。';
-  return { ok: true, message: '已发布版本 ' + version + '\n' + next };
+  return { ok: true, message: '已发布版本 ' + version + summary + '\n' + next };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

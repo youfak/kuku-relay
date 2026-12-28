@@ -32,6 +32,11 @@ async function route(request, env, ctx) {
   }
   const key = relayKeyBytes(env.KUKU_RELAY_KEY);
   const managed = !!adminKeyBytes(env);
+  // 管理密钥缺失不能自动恢复共享访问，二次验证缺失不能退回单因素管理。
+  if (((env.KUKU_REQUIRE_ADMIN === '1' || env.KUKU_REQUIRE_TOTP === '1') && !managed) ||
+      (env.KUKU_REQUIRE_TOTP === '1' && !env.KUKU_ADMIN_TOTP_SECRET)) {
+    return failure(503, 'required management secret unavailable');
+  }
   if (managed) sampleUsage(env, ctx);
   if (path === '/admin' || path.startsWith('/admin/')) {
     return adminRoute(request, url, env, ctx);

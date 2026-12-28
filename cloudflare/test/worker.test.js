@@ -3,6 +3,23 @@ import assert from 'node:assert/strict';
 import { start, headers } from './fixture.js';
 import { readiness } from '../src/readiness.js';
 
+test('管理保护标志保留时，密钥丢失不能恢复共享密钥或降级为单因素登录', async t => {
+  const admin = 'isolated-test-admin-key-123456789012345';
+  for (const vars of [
+    { KUKU_REQUIRE_ADMIN: '1' },
+    { KUKU_REQUIRE_TOTP: '1', KUKU_ADMIN_KEY: admin },
+  ]) {
+    const mf = await start(t, undefined, vars);
+    for (const path of ['/healthz', '/v1/peers', '/admin/api/status']) {
+      const r = await mf.dispatchFetch('https://relay.test' + path, {
+        headers: path.startsWith('/admin') ? { authorization: 'Bearer ' + admin } : headers,
+      });
+      assert.equal(r.status, 503);
+      assert.ok(!(await r.text()).includes(admin));
+    }
+  }
+});
+
 test('历史 Compose 占位值不应作为有效凭证', async t => {
   const value = 'kuku_replace_with_your_key';
   const mf = await start(t, value);

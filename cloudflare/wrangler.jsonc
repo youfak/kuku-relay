@@ -4,6 +4,7 @@
   "main": "src/index.js",
   "compatibility_date": "2026-12-16",
   "workers_dev": true,
+  "keep_vars": true,
   "preview_urls": false,
   "secrets": { "required": ["KUKU_RELAY_KEY"] },
   "observability": { "enabled": false },

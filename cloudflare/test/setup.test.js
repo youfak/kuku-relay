@@ -8,9 +8,11 @@ test('一键部署：模板不含真实密钥，云端不依赖本地密钥文�
   const pkg = JSON.parse(read('package.json'));
   const config = JSON.parse(read('wrangler.jsonc'));
   assert.equal(read('.dev.vars.example').trim(), 'KUKU_RELAY_KEY=');
+  assert.equal(config.keep_vars, true);
   assert.deepEqual(config.secrets.required, ['KUKU_RELAY_KEY']);
   assert.ok(pkg.cloudflare.bindings.KUKU_RELAY_KEY.description);
   assert.equal(pkg.scripts.deploy, 'node deploy.js');
+  assert.equal(pkg.scripts['deploy:admin'], 'node deploy.js --require-admin');
   assert.equal(pkg.scripts['deploy:local'], 'node deploy.js --local-key');
   assert.deepEqual(config.migrations[0].new_sqlite_classes, ['RelayRoom', 'Directory']);
 });
