@@ -4,350 +4,1014 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>KuKu Relay · VPS 管理</title>
+<title>KuKu Relay · 节点管理</title>
 <style nonce="__NONCE__">
-*{box-sizing:border-box}
-[hidden]{display:none!important}
-body{margin:0;background:#f2f6f6;color:#14323c;font:15px/1.6 system-ui,sans-serif;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-main{width:min(1100px,100% - 32px);margin:24px auto 64px}
-header,.row,li{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
-header{font-size:22px;font-weight:750;letter-spacing:-.03em}
-.brand{background:#087363;padding:3px 10px;border-radius:10px;color:white}
-.fill{flex:1;min-width:120px}
-.stack,section,form,.grid{display:grid;align-content:start;min-width:0;gap:14px}
-.grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr))}
-section{padding:clamp(16px,3vw,24px);background:white;border-radius:18px;border:1px solid #dae5e7;box-shadow:0 5px 22px #14323c07}
-#login{width:min(460px,100%);margin:9vh auto}
-input,button{font:inherit;border-radius:9px;min-height:44px;padding:9px 12px;color:inherit}
-input{width:100%;border:1px solid #97b0b3;min-width:0;font-size:16px}
-button{border:0;background:#e5eef0;font-weight:650;cursor:pointer}
-.primary{background:#087363;color:white}
-.danger{background:#ffece9;color:#972d22}
-button:disabled{opacity:.55;cursor:wait}
-button:enabled:hover{filter:brightness(.94)}
-:focus-visible{outline:3px solid #178caf;outline-offset:3px}
-h1,h2,h3,p,ul{margin:0}
-h1{font-size:22px}
-h2{font-size:18px}
-h3{font-size:16px}
-label{font-weight:600}
-p,small{color:#526973;font-size:14px;display:block}
-#notice{min-height:26px;text-align:center;margin:8px 0;color:#8c3b1b}
-#summary{background:#133e48;color:white;border:0}
-#summary small{color:#bce6de}
-strong{font-size:clamp(23px,3vw,29px);display:block;letter-spacing:-.03em}
-#result,#edit{padding:14px;border-radius:12px;background:#ecf8f4}
-ul{padding:0;max-height:408px;overflow:auto}
-li{border-top:1px solid #e3eded;padding:12px 2px}
-code,#token{font-family:ui-monospace,monospace}
-#build{text-align:center}
-@media(max-width:540px){#metrics{grid-template-columns:repeat(2,minmax(0,1fr))}header{font-size:18px}}
+:root {
+  --bg: #f1f5f9;
+  --surface: #ffffff;
+  --surface-2: #f8fafc;
+  --surface-hover: #f1f5f9;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --text: #0f172a;
+  --text-muted: #64748b;
+  --text-soft: #94a3b8;
+  --accent: #0d9488;
+  --accent-hover: #0f766e;
+  --accent-soft: #ccfbf1;
+  --accent-text: #115e59;
+  --danger: #dc2626;
+  --danger-soft: #fef2f2;
+  --danger-border: #fecaca;
+  --warn-soft: #fffbeb;
+  --warn-text: #b45309;
+  --warn-border: #fde68a;
+  --ok-soft: #ecfdf5;
+  --ok-text: #047857;
+  --ok-border: #a7f3d0;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow: 0 4px 20px -2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --radius: 16px;
+  --radius-sm: 10px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b1117;
+    --surface: #131b24;
+    --surface-2: #19232e;
+    --surface-hover: #1e2a38;
+    --border: #243040;
+    --border-strong: #334155;
+    --text: #f1f5f9;
+    --text-muted: #94a3b8;
+    --text-soft: #64748b;
+    --accent: #14b8a6;
+    --accent-hover: #2dd4bf;
+    --accent-soft: rgba(20, 184, 166, 0.14);
+    --accent-text: #5eead4;
+    --danger: #f87171;
+    --danger-soft: rgba(239, 68, 68, 0.14);
+    --danger-border: rgba(239, 68, 68, 0.3);
+    --warn-soft: rgba(245, 158, 11, 0.14);
+    --warn-text: #fbbf24;
+    --warn-border: rgba(245, 158, 11, 0.3);
+    --ok-soft: rgba(16, 185, 129, 0.14);
+    --ok-text: #34d399;
+    --ok-border: rgba(16, 185, 129, 0.3);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+    --shadow: 0 8px 28px -4px rgba(0, 0, 0, 0.45);
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  -webkit-font-smoothing: antialiased;
+}
+
+.shell {
+  width: min(1140px, 100% - 32px);
+  margin: 0 auto;
+  padding: 20px 0 56px;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  margin-bottom: 18px;
+}
+
+.brand-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.brand-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #0d9488, #0f766e);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  box-shadow: 0 2px 8px rgba(13, 148, 136, 0.3);
+}
+
+.brand-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.brand-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  display: block;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stack { display: grid; gap: 18px; align-content: start; min-width: 0; }
+.row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.fill { flex: 1; min-width: 140px; }
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: clamp(16px, 2.5vw, 24px);
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+h1, h2, h3, p, ul { margin: 0; }
+h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+h2 { font-size: 17px; font-weight: 700; letter-spacing: -0.015em; }
+h3 { font-size: 15px; font-weight: 650; }
+p, small { color: var(--text-muted); font-size: 13px; }
+small { display: block; }
+
+.notice {
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 13px;
+  font-weight: 500;
+  margin-bottom: 16px;
+  text-align: center;
+}
+.notice:empty { display: none; }
+
+/* Login Card */
+#login {
+  width: min(420px, 100%);
+  margin: 7vh auto;
+  padding: 28px;
+}
+
+.login-head {
+  text-align: center;
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+}
+
+.login-head .brand-icon {
+  width: 46px;
+  height: 46px;
+  border-radius: 13px;
+  margin-bottom: 4px;
+}
+
+.host-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Forms & Inputs */
+form { display: grid; gap: 14px; min-width: 0; }
+
+label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+input {
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  transition: border-color 0.15s, box-shadow 0.15s, background-color 0.15s;
+}
+
+input::placeholder { color: var(--text-soft); }
+input:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.mono { font-family: var(--mono); }
+
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 7px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s, transform 0.05s, opacity 0.15s;
+  white-space: nowrap;
+}
+
+button:enabled:hover { background: var(--surface-hover); border-color: var(--text-soft); }
+button:enabled:active { transform: translateY(1px); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  min-height: 42px;
+  padding: 9px 18px;
+}
+button.primary:enabled:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+
+button.danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+button.danger:enabled:hover { filter: brightness(0.95); }
+
+button.sm { min-height: 32px; padding: 4px 10px; font-size: 12px; border-radius: 8px; }
+
+/* Metrics Grid */
+.section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.metric-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+  box-shadow: var(--shadow-sm);
+  display: grid;
+  gap: 6px;
+  align-content: start;
+}
+
+.metric-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.metric-val {
+  font-size: clamp(20px, 2.4vw, 25px);
+  font-weight: 750;
+  letter-spacing: -0.03em;
+  color: var(--text);
+  line-height: 1.2;
+}
+
+.metric-sub {
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 12px;
+}
+
+.subpanel {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  display: grid;
+  gap: 14px;
+}
+
+.callout-ok {
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  border-radius: 12px;
+  padding: 16px;
+  display: grid;
+  gap: 10px;
+}
+.callout-ok label { color: var(--ok-text); }
+.callout-ok input { background: var(--surface); font-family: var(--mono); font-size: 13px; }
+
+.callout-edit {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  border-radius: 12px;
+  padding: 16px;
+}
+
+/* Badges */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+.badge-ok { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok-text); }
+.badge-warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn-text); }
+.badge-danger { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+/* Lists */
+.list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 8px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.list-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-soft);
+  font-size: 13px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+}
+
+.list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.list-item:hover { background: var(--surface-2); border-color: var(--border-strong); }
+
+.item-main { flex: 1; min-width: 200px; display: grid; gap: 5px; }
+.item-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.item-title { font-weight: 650; font-size: 14px; color: var(--text); }
+.item-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--text-muted); }
+.item-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+
+.split-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.compact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: 13px;
+}
+
+.compact-time {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.footer-info {
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-soft);
+  padding-top: 4px;
+}
+
+svg.ico { width: 15px; height: 15px; flex-shrink: 0; }
+
+@media (max-width: 860px) {
+  .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .split-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 480px) {
+  .shell { width: min(100% - 20px, 1140px); padding-top: 12px; }
+  .topbar { padding: 10px 14px; }
+  .card { padding: 14px; }
+}
 </style>
 </head>
 <body>
-<main>
-  <header><span class="brand">K</span><span class="fill">KuKu Relay · VPS</span><button id="logout" hidden>退出管理</button></header>
-  <p id="notice" role="status" aria-live="polite"></p>
-  <section id="login">
-    <h1>登录节点管理</h1>
-    <p id="host"></p>
-    <form id="auth" autocomplete="off">
-      <label>管理员密钥<input id="secret" required type="password" autocomplete="off" spellcheck="false" maxlength="256"></label>
-      <label id="otpLabel" hidden>验证器动态码<input id="otp" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code"></label>
-      <button class="primary" id="enter">登录</button>
-    </form>
-    <small>使用管理员密钥而非中继访问密钥。短期会话只保存在本页内存，刷新或到期后需重新登录。</small>
-  </section>
-  <div id="dashboard" class="stack" hidden>
-    <div class="row"><h1 class="fill">运行概览</h1><small id="updated"></small><button id="refresh">刷新</button></div>
-    <section id="summary">
-      <div id="metrics" class="grid">
-        <div><small>CPU</small><strong id="cpu"></strong></div>
-        <div><small>内存</small><strong id="memory"></strong></div>
-        <div><small>连接数</small><strong id="connections"></strong></div>
-        <div><small>活跃会话</small><strong id="sessions"></strong></div>
-        <div><small>接收速率</small><strong id="rx"></strong><small id="rxTotal"></small></div>
-        <div><small>发送速率</small><strong id="tx"></strong><small id="txTotal"></small></div>
-        <div><small>运行时间</small><strong id="uptime"></strong></div>
-        <div><small>在线登记</small><strong id="count"></strong></div>
+<div class="shell">
+  <header class="topbar" id="topbar" hidden>
+    <div class="brand-wrap">
+      <div class="brand-icon" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
       </div>
-      <small>手动刷新查看采样间隔内的平均中继速率和进程 CPU 占宿主总算力的比例。内存为进程常驻内存。首次采样或指标不可用时显示「—」。</small>
-    </section>
-    <section>
-      <div class="row"><h2 class="fill">设备授权</h2><p id="policy"></p><button id="mode"></button></div>
-      <p>每台设备单独签发一枚密钥。关闭共享密钥前先确认两端均已导入设备密钥。</p>
-      <form id="grant" autocomplete="off">
-        <div class="grid">
-          <label>设备名称<input id="label" maxlength="32" required placeholder="例如：书房台式机"></label>
-          <label>有效期（秒）<input id="ttl" type="number" required min="0" max="31536000" value="0"></label>
-          <label>并发连接上限<input id="limit" type="number" required min="0" max="128" value="0"></label>
-          <label>速率上限（kbps）<input id="rate" type="number" required min="0" max="1000000" value="0"></label>
-        </div>
-        <small>0 表示不另设设备限制。一个会话可能同时使用信令、控制和媒体连接。</small>
-        <label>绑定 Ed25519 公钥（可选）<input id="pub" pattern="[0-9a-fA-F]{64}" maxlength="64" spellcheck="false" placeholder="64 位十六进制设备公钥，不要填写私钥"></label>
-        <small>仅支持签名请求的原生客户端可使用绑定密钥，请先配置 WSS。旧客户端请留空。</small>
-        <button class="primary" id="issue">签发密钥</button>
-      </form>
-      <div class="stack" id="result" hidden>
-        <label>设备密钥仅显示一次，请立即保存<input id="token" readonly autocomplete="off" spellcheck="false"></label>
-        <div class="row"><button id="copy">复制密钥</button><button id="clear">已保存，清除</button></div>
-        <small id="copied" role="status"></small>
+      <div>
+        <div class="brand-title">KuKu Relay</div>
+        <span class="brand-sub" id="topHost">VPS 节点管理</span>
       </div>
-      <form id="edit" autocomplete="off" hidden>
-        <h3 id="editTitle"></h3>
-        <label id="graceField">旧密钥过渡期（秒，0 表示立即失效）<input id="grace" type="number" min="0" max="86400" value="300" required></label>
-        <div class="grid" id="limitFields">
-          <label>并发连接上限<input id="newLimit" type="number" min="0" max="128" required></label>
-          <label>速率上限（kbps）<input id="newRate" type="number" min="0" max="1000000" required></label>
-        </div>
-        <div class="row"><button class="primary" id="save">保存</button><button type="button" id="cancel">取消</button></div>
-      </form>
-      <ul id="devices" aria-label="设备列表"></ul>
-    </section>
-    <div class="grid">
-      <section><h2>在线设备</h2><small>设备识别码与授权编号不同。</small><ul id="online"></ul></section>
-      <section><h2>最近操作</h2><small>仅保留最近 100 条记录。</small><ul id="audit"></ul></section>
     </div>
-    <small id="build"></small>
-  </div>
-</main>
+    <div class="topbar-actions">
+      <span class="badge" id="updated"></span>
+      <button id="refresh" type="button">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+        刷新
+      </button>
+      <button id="logout" type="button" hidden>
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        退出管理
+      </button>
+    </div>
+  </header>
+
+  <p id="notice" class="notice" role="status" aria-live="polite"></p>
+
+  <section id="login" class="card">
+    <div class="login-head">
+      <div class="brand-icon" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+      </div>
+      <h1>KuKu Relay 节点管理</h1>
+      <span class="host-pill" id="host"></span>
+    </div>
+    <form id="auth" autocomplete="off">
+      <label>管理员密钥
+        <input id="secret" required type="password" autocomplete="off" spellcheck="false" maxlength="256" placeholder="输入 KUKU_ADMIN_KEY">
+      </label>
+      <label id="otpLabel" hidden>验证器动态码
+        <input id="otp" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code" placeholder="6 位数字动态码">
+      </label>
+      <button class="primary" id="enter">登录管理控制台</button>
+    </form>
+    <small>请使用管理员密钥而非中继访问密钥。短期会话仅保存在当前页面内存，刷新或到期后需重新登录。</small>
+  </section>
+
+  <main id="dashboard" class="stack" hidden>
+    <section class="stack" aria-label="运行概览">
+      <div class="metrics-grid" id="metrics">
+        <div class="metric-card">
+          <div class="metric-label">CPU 占用</div>
+          <div class="metric-val" id="cpu">—</div>
+          <div class="metric-sub">进程占宿主总算力</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">常驻内存</div>
+          <div class="metric-val" id="memory">—</div>
+          <div class="metric-sub">RSS 物理内存</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">当前连接数</div>
+          <div class="metric-val" id="connections">—</div>
+          <div class="metric-sub">活跃 TCP/WS 连接</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">活跃会话</div>
+          <div class="metric-val" id="sessions">—</div>
+          <div class="metric-sub">正在中继的房间会话</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">接收速率</div>
+          <div class="metric-val" id="rx">—</div>
+          <div class="metric-sub" id="rxTotal"></div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">发送速率</div>
+          <div class="metric-val" id="tx">—</div>
+          <div class="metric-sub" id="txTotal"></div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">运行时间</div>
+          <div class="metric-val" id="uptime">—</div>
+          <div class="metric-sub">自本次启动以来</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">在线登记</div>
+          <div class="metric-val" id="count">—</div>
+          <div class="metric-sub">活跃在线设备数</div>
+        </div>
+      </div>
+      <small>手动刷新以采样间隔内的平均中继速率与 CPU 占比；首次采样或指标不可用时显示「—」。</small>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>设备授权与访问策略</h2>
+          <p>为每台设备签发独立密钥；关闭共享密钥前请先确认两端均已导入设备密钥。</p>
+        </div>
+        <div class="row">
+          <span class="badge" id="policy"></span>
+          <button id="mode" type="button"></button>
+        </div>
+      </div>
+
+      <form id="grant" class="subpanel" autocomplete="off">
+        <h3>签发新设备密钥</h3>
+        <div class="form-grid">
+          <label>设备名称
+            <input id="label" maxlength="32" required placeholder="例如：书房台式机">
+          </label>
+          <label>有效期（秒，0 为长期）
+            <input id="ttl" type="number" required min="0" max="31536000" value="0">
+          </label>
+          <label>并发连接上限（0 为默认）
+            <input id="limit" type="number" required min="0" max="128" value="0">
+          </label>
+          <label>速率上限 kbps（0 为默认）
+            <input id="rate" type="number" required min="0" max="1000000" value="0">
+          </label>
+        </div>
+        <label>绑定 Ed25519 公钥（可选）
+          <input id="pub" class="mono" pattern="[0-9a-fA-F]{64}" maxlength="64" spellcheck="false" placeholder="64 位十六进制设备公钥（切勿填写私钥）">
+        </label>
+        <div class="row">
+          <small class="fill">一个会话可能同时使用信令、控制与媒体连接；仅支持签名请求的原生客户端可绑定公钥（需先配置 WSS）。</small>
+          <button class="primary" id="issue">签发密钥</button>
+        </div>
+      </form>
+
+      <div class="callout-ok" id="result" hidden>
+        <label>设备密钥仅显示一次，请立即复制保存
+          <input id="token" readonly autocomplete="off" spellcheck="false">
+        </label>
+        <div class="row">
+          <button id="copy" type="button">复制密钥</button>
+          <button id="clear" type="button">已保存，清除显示</button>
+          <small id="copied" role="status"></small>
+        </div>
+      </div>
+
+      <form id="edit" class="callout-edit" autocomplete="off" hidden>
+        <h3 id="editTitle"></h3>
+        <label id="graceField">旧密钥过渡期（秒，0 表示立即失效）
+          <input id="grace" type="number" min="0" max="86400" value="300" required>
+        </label>
+        <div class="form-grid" id="limitFields">
+          <label>并发连接上限
+            <input id="newLimit" type="number" min="0" max="128" required>
+          </label>
+          <label>速率上限（kbps）
+            <input id="newRate" type="number" min="0" max="1000000" required>
+          </label>
+        </div>
+        <div class="row">
+          <button class="primary" id="save">保存修改</button>
+          <button type="button" id="cancel">取消</button>
+        </div>
+      </form>
+
+      <ul id="devices" class="list" aria-label="设备列表"></ul>
+    </section>
+
+    <div class="split-grid">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>在线设备</h2>
+            <p>设备识别码与授权编号相互独立。</p>
+          </div>
+        </div>
+        <ul id="online" class="list"></ul>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>最近操作</h2>
+            <p>仅保留最近 100 条审计记录。</p>
+          </div>
+        </div>
+        <ul id="audit" class="list"></ul>
+      </section>
+    </div>
+
+    <div class="footer-info" id="build"></div>
+  </main>
+</div>
+
 <script nonce="__NONCE__">
 'use strict';
 const needOtp = __TOTP__;
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
-const date = ms => new Date(ms).toLocaleString('zh-CN', {hour12:false});
+const date = ms => new Date(ms).toLocaleString('zh-CN', {hour12: false});
 const labels = new Map(Object.entries({
-  login:'登录', login_failed:'登录失败', logout:'退出', ready:'就绪检查', probe:'连接测试',
-  issue:'签发', block:'封禁', unblock:'解除封禁', revoke:'撤销', rotate:'轮换', limits:'修改限额',
-  device_only:'关闭共享密钥', shared_enabled:'启用共享密钥'
+  login: '登录', login_failed: '登录失败', logout: '退出', ready: '就绪检查', probe: '连接测试',
+  issue: '签发', block: '封禁', unblock: '解除封禁', revoke: '撤销', rotate: '轮换', limits: '修改限额',
+  device_only: '关闭共享密钥', shared_enabled: '启用共享密钥'
 }));
 let session, timer;
+
 text('host', location.host);
+text('topHost', location.host + ' · VPS 管理');
 $('otpLabel').hidden = !needOtp;
 $('otp').required = needOtp;
+
 function bytes(n) {
   if (!Number.isFinite(n)) return '—';
-  const units=['B','KiB','MiB','GiB','TiB'];
-  let i=0;
-  while(n>=1024 && i<units.length-1){n/=1024;i++;}
-  return n.toLocaleString('zh-CN',{maximumFractionDigits:1})+' '+units[i];
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return n.toLocaleString('zh-CN', {maximumFractionDigits: 1}) + ' ' + units[i];
 }
+
 function clearToken() {
-  $('token').value='';
-  $('result').hidden=true;
-  text('copied','');
+  $('token').value = '';
+  $('result').hidden = true;
+  text('copied', '');
 }
-function exit(message='') {
+
+function exit(message = '') {
   clearTimeout(timer);
   session?.abort.abort();
-  session=null;
-  for (const id of ['auth','grant','edit']) $(id).reset();
-  for (const item of document.querySelectorAll('#dashboard [id]')) {
-    if (item.matches('ul,strong,small,h3,p,#mode')) item.textContent='';
+  session = null;
+  for (const id of ['auth', 'grant', 'edit']) $(id).reset();
+  for (const item of document.querySelectorAll('#dashboard ul, #dashboard .metric-val, #dashboard .metric-sub, #editTitle, #policy, #mode, #updated, #build')) {
+    if (item.id === 'rxTotal' || item.id === 'txTotal' || item.matches('ul, #editTitle, #policy, #mode, #updated, #build')) {
+      item.textContent = '';
+    } else if (item.classList.contains('metric-val')) {
+      item.textContent = '—';
+    }
   }
   clearToken();
-  $('edit').hidden=$('dashboard').hidden=$('logout').hidden=true;
-  $('login').hidden=$('enter').disabled=false;
-  text('notice',message);
+  $('edit').hidden = $('dashboard').hidden = $('topbar').hidden = $('logout').hidden = true;
+  $('login').hidden = $('enter').disabled = false;
+  text('notice', message);
 }
+
 async function api(s, action, data, password) {
-  const headers={Authorization:action==='login'?'Bearer '+password:'Session '+s.token};
-  const options={headers,method:'GET',cache:'no-store',credentials:'omit',mode:'same-origin',redirect:'error',
-    signal:AbortSignal.any([s.abort.signal,AbortSignal.timeout(12000)])};
+  const headers = {Authorization: action === 'login' ? 'Bearer ' + password : 'Session ' + s.token};
+  const options = {
+    headers, method: 'GET', cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error',
+    signal: AbortSignal.any([s.abort.signal, AbortSignal.timeout(12000)])
+  };
   if (data !== undefined) {
-    headers['Content-Type']='application/json';
-    options.method='POST';
-    options.body=JSON.stringify(data);
+    headers['Content-Type'] = 'application/json';
+    options.method = 'POST';
+    options.body = JSON.stringify(data);
   }
-  const response=await fetch('/admin/api/'+action,options);
-  if (!response.ok) throw Object.assign(new Error(),{status:response.status});
-  const result=await response.json();
+  const response = await fetch('/admin/api/' + action, options);
+  if (!response.ok) throw Object.assign(new Error(), {status: response.status});
+  const result = await response.json();
   s.abort.signal.throwIfAborted();
   return result;
 }
-function controls(s) {
-  for (const button of $('dashboard').querySelectorAll('button')) {
-    if (!['clear','copy'].includes(button.id)) button.disabled=s.busy;
-  }
-  $('mode').disabled=s.busy || (!s.deviceOnly && !s.usable);
-  $('issue').disabled=s.busy || !applyReady(s);
-  $('enter').disabled=s.busy;
-}
+
 function applyReady(s) { return $('result').hidden && !s.edit; }
+
+function controls(s) {
+  for (const button of document.querySelectorAll('#dashboard button, #topbar button')) {
+    if (!['clear', 'copy'].includes(button.id)) button.disabled = s.busy;
+  }
+  $('mode').disabled = s.busy || (!s.deviceOnly && !s.usable);
+  $('issue').disabled = s.busy || !applyReady(s);
+  $('enter').disabled = s.busy;
+}
+
 async function run(task) {
-  const s=session;
+  const s = session;
   if (!s || s.busy) return;
-  s.busy=true;
+  s.busy = true;
   controls(s);
-  text('notice','');
+  text('notice', '');
   try { await task(s); }
-  catch(e) {
-    if (s!==session) return;
-    const auth=e.status===401 || e.status===403;
-    const reason=auth?'登录失败或会话已失效，请核对密钥及动态码。':
-      e.status===429?'操作过于频繁，请稍后重试。':
-      e.status===400?'请求无效，请核对填写内容、设备状态及限额。':'请求未完成，刷新核对节点状态后再试。';
+  catch (e) {
+    if (s !== session) return;
+    const auth = e.status === 401 || e.status === 403;
+    const reason = auth ? '登录失败或会话已失效，请核对密钥及动态码。' :
+      e.status === 429 ? '操作过于频繁，请稍后重试。' :
+      e.status === 400 ? '请求无效，请核对填写内容、设备状态及限额。' : '请求未完成，刷新核对节点状态后再试。';
     if (auth || !$('login').hidden) return exit(reason);
-    text('notice',reason);
+    text('notice', reason);
   } finally {
-    if (s===session) {s.busy=false;controls(s);}
+    if (s === session) { s.busy = false; controls(s); }
   }
 }
-function list(id, items, describe) {
-  const ul=$(id);
+
+function badge(label, kind) {
+  const span = document.createElement('span');
+  span.className = 'badge ' + (kind || '');
+  const dot = document.createElement('span');
+  dot.className = 'dot';
+  span.append(dot, label);
+  return span;
+}
+
+function renderEmpty(ul, msg = '暂无记录') {
+  const div = document.createElement('li');
+  div.className = 'list-empty';
+  div.textContent = msg;
+  ul.append(div);
+}
+
+function renderCompact(id, items, describe) {
+  const ul = $(id);
   ul.replaceChildren();
-  if (!items.length) text(id,'暂无记录');
+  if (!items.length) return renderEmpty(ul);
   for (const item of items) {
-    const [title,sub,actions=[]]=describe(item);
-    const row=document.createElement('li');
-    const name=document.createElement('div');
-    name.className='fill';
-    name.textContent=title;
-    const detail=document.createElement('small');
-    detail.textContent=sub;
-    name.append(detail);
-    row.append(name);
-    for (const action of actions) {
-      const button=document.createElement('button');
-      button.textContent=labels.get(action);
-      if (action==='revoke') button.className='danger';
-      button.onclick=()=>manage(action,item);
-      row.append(button);
+    const [title, time, isOnline] = describe(item);
+    const li = document.createElement('li');
+    li.className = 'compact-row';
+    const left = document.createElement('span');
+    left.className = 'mono';
+    if (isOnline) {
+      const wrap = document.createElement('span');
+      wrap.className = 'item-title-row';
+      const b = badge(title, 'badge-ok');
+      wrap.append(b);
+      li.append(wrap);
+    } else {
+      left.textContent = title;
+      li.append(left);
     }
-    ul.append(row);
+    const right = document.createElement('span');
+    right.className = 'compact-time';
+    right.textContent = time;
+    li.append(right);
+    ul.append(li);
   }
 }
+
+function renderDevices(devices, now, expired) {
+  const ul = $('devices');
+  ul.replaceChildren();
+  if (!devices.length) return renderEmpty(ul, '尚未签发任何设备密钥');
+  for (const d of devices) {
+    const isExp = expired(d);
+    const statusText = isExp ? '已过期' : d.blocked ? '已封禁' : '正常';
+    const statusClass = isExp ? 'badge-danger' : d.blocked ? 'badge-warn' : 'badge-ok';
+
+    const li = document.createElement('li');
+    li.className = 'list-item';
+
+    const main = document.createElement('div');
+    main.className = 'item-main';
+
+    const titleRow = document.createElement('div');
+    titleRow.className = 'item-title-row';
+    const title = document.createElement('span');
+    title.className = 'item-title';
+    title.textContent = d.label;
+    const idBadge = document.createElement('span');
+    idBadge.className = 'badge mono';
+    idBadge.textContent = d.id;
+    titleRow.append(title, badge(statusText, statusClass), idBadge);
+
+    const meta = document.createElement('div');
+    meta.className = 'item-meta';
+    const parts = [
+      '有效期: ' + (d.expiresAt ? date(d.expiresAt) : '长期'),
+      '并发: ' + (d.maxConnections || '默认'),
+      '速率: ' + (d.rateKbps ? d.rateKbps + ' kbps' : '默认')
+    ];
+    if (d.graceUntil > now) parts.push('旧密钥可用至: ' + date(d.graceUntil));
+    if (d.publicKeyHex) parts.push('公钥: ' + d.publicKeyHex.slice(0, 12) + '…');
+    for (const p of parts) {
+      const span = document.createElement('span');
+      span.textContent = p;
+      meta.append(span);
+    }
+
+    main.append(titleRow, meta);
+    li.append(main);
+
+    const actionsDiv = document.createElement('div');
+    actionsDiv.className = 'item-actions';
+    const actions = isExp ? ['revoke'] : ['limits', ...(d.blocked ? ['unblock'] : ['rotate', 'block']), 'revoke'];
+    for (const action of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sm' + (action === 'revoke' ? ' danger' : '');
+      btn.textContent = labels.get(action);
+      btn.onclick = () => manage(action, d);
+      actionsDiv.append(btn);
+    }
+    li.append(actionsDiv);
+    ul.append(li);
+  }
+}
+
 async function refresh(s) {
-  const data=await api(s,'status');
-  if (s!==session) return;
-  const {devices,metrics:m,online,audit,now}=data;
-  const expired=d=>d.expiresAt && d.expiresAt<=now;
-  s.deviceOnly=data.deviceOnly;
-  s.usable=devices.filter(d=>!d.blocked && !expired(d)).length;
-  text('updated','更新于 '+date(now));
-  text('build',location.host+' · v'+data.version+' · '+data.revision);
-  text('policy',(s.deviceOnly?'仅设备密钥':'允许共享密钥')+' · 有效 '+s.usable+'/'+devices.length);
-  text('mode',s.deviceOnly?'恢复共享密钥':'关闭共享密钥');
-  text('cpu',Number.isFinite(m.cpuPercent)?m.cpuPercent.toFixed(1)+'%':'—');
-  text('memory',bytes(m.memoryBytes));
-  text('connections',m.connections??'—');
-  text('sessions',m.sessions??'—');
-  for (const dir of ['rx','tx']) {
-    const rate=m[dir+'Bps'];
-    text(dir,Number.isFinite(rate)?bytes(rate)+'/s':'—');
-    text(dir+'Total','累计 '+bytes(m[dir+'Bytes']));
+  const data = await api(s, 'status');
+  if (s !== session) return;
+  const {devices, metrics: m, online, audit, now} = data;
+  const expired = d => d.expiresAt && d.expiresAt <= now;
+  s.deviceOnly = data.deviceOnly;
+  s.usable = devices.filter(d => !d.blocked && !expired(d)).length;
+
+  text('updated', '更新于 ' + date(now));
+  text('build', location.host + ' · v' + data.version + (data.revision ? ' · ' + data.revision : ''));
+
+  const policyEl = $('policy');
+  policyEl.className = 'badge ' + (s.deviceOnly ? 'badge-ok' : 'badge-warn');
+  policyEl.textContent = (s.deviceOnly ? '仅设备密钥' : '允许共享密钥') + ' · 有效 ' + s.usable + '/' + devices.length;
+
+  text('mode', s.deviceOnly ? '恢复共享密钥' : '关闭共享密钥');
+  text('cpu', Number.isFinite(m.cpuPercent) ? m.cpuPercent.toFixed(1) + '%' : '—');
+  text('memory', bytes(m.memoryBytes));
+  text('connections', m.connections ?? '—');
+  text('sessions', m.sessions ?? '—');
+  for (const dir of ['rx', 'tx']) {
+    const rate = m[dir + 'Bps'];
+    text(dir, Number.isFinite(rate) ? bytes(rate) + '/s' : '—');
+    text(dir + 'Total', '累计 ' + bytes(m[dir + 'Bytes']));
   }
-  text('uptime',Number.isFinite(m.uptimeSecs)?Math.floor(m.uptimeSecs/3600)+'h '+Math.floor(m.uptimeSecs/60)%60+'m':'—');
-  text('count',online.length);
-  list('online',online,d=>[d.id,date(d.at)]);
-  list('audit',audit,e=>[(labels.get(e.action)||e.action)+(e.id?' · '+e.id:''),date(e.at)]);
-  list('devices',devices,d=>{
-    const status=expired(d)?'已过期':d.blocked?'已封禁':'正常';
-    const detail=[status,d.id,'有效期 '+(d.expiresAt?date(d.expiresAt):'长期'),
-      '并发 '+(d.maxConnections||'默认'),'速率 '+(d.rateKbps?d.rateKbps+' kbps':'默认')];
-    if (d.graceUntil>now) detail.push('旧密钥可用至 '+date(d.graceUntil));
-    if (d.publicKeyHex) detail.push('公钥 '+d.publicKeyHex.slice(0,10)+'…');
-    return [d.label,detail.join(' · '),expired(d)?['revoke']:
-      ['limits',...(d.blocked?['unblock']:['rotate','block']),'revoke']];
-  });
+  text('uptime', Number.isFinite(m.uptimeSecs) ? Math.floor(m.uptimeSecs / 3600) + 'h ' + Math.floor(m.uptimeSecs / 60) % 60 + 'm' : '—');
+  text('count', online.length);
+
+  renderDevices(devices, now, expired);
+  renderCompact('online', online, d => [d.id, date(d.at), true]);
+  renderCompact('audit', audit, e => [(labels.get(e.action) || e.action) + (e.id ? ' · ' + e.id : ''), date(e.at), false]);
 }
+
 async function issue(s, action, data) {
-  const grant=await api(s,action,data);
-  if (s!==session) return;
-  $('token').value=grant.token;
-  $('result').hidden=false;
+  const grant = await api(s, action, data);
+  if (s !== session) return;
+  $('token').value = grant.token;
+  $('result').hidden = false;
   $('grant').reset();
   closeEdit();
   await refresh(s);
 }
+
 function closeEdit() {
-  if (session) session.edit=null;
-  $('edit').hidden=true;
+  if (session) session.edit = null;
+  $('edit').hidden = true;
   $('edit').reset();
-  text('editTitle','');
+  text('editTitle', '');
 }
-function manage(action,d) {
+
+function manage(action, d) {
   if (!session || session.busy) return;
-  if (!applyReady(session)) return text('notice','请先保存并清除密钥，或关闭正在编辑的表单。');
-  if (action==='limits' || action==='rotate') {
-    session.edit={id:d.id,action};
-    const rotate=action==='rotate';
-    text('editTitle',labels.get(action)+' · '+d.label+' · '+d.id);
-    $('graceField').hidden=$('grace').disabled=!rotate;
-    $('limitFields').hidden=$('newLimit').disabled=$('newRate').disabled=rotate;
-    $('newLimit').value=d.maxConnections;
-    $('newRate').value=d.rateKbps;
-    $('edit').hidden=false;
+  if (!applyReady(session)) return text('notice', '请先保存并清除密钥，或关闭正在编辑的表单。');
+  if (action === 'limits' || action === 'rotate') {
+    session.edit = {id: d.id, action};
+    const rotate = action === 'rotate';
+    text('editTitle', labels.get(action) + ' · ' + d.label + ' · ' + d.id);
+    $('graceField').hidden = $('grace').disabled = !rotate;
+    $('limitFields').hidden = $('newLimit').disabled = $('newRate').disabled = rotate;
+    $('newLimit').value = d.maxConnections;
+    $('newRate').value = d.rateKbps;
+    $('edit').hidden = false;
     controls(session);
-    $(rotate?'grace':'newLimit').focus();
+    $(rotate ? 'grace' : 'newLimit').focus();
     return;
   }
-  if (!confirm(labels.get(action)+'设备 '+d.label+'（'+d.id+'）？'+(action==='revoke'?'此操作不可撤销。':''))) return;
-  run(async s=>{await api(s,action,{id:d.id});await refresh(s);});
+  if (!confirm(labels.get(action) + '设备 ' + d.label + '（' + d.id + '）？' + (action === 'revoke' ? '此操作不可撤销。' : ''))) return;
+  run(async s => { await api(s, action, {id: d.id}); await refresh(s); });
 }
-$('auth').onsubmit=e=>{
+
+$('auth').onsubmit = e => {
   e.preventDefault();
-  const password=$('secret').value.trim();
-  const otp=$('otp').value;
+  const password = $('secret').value.trim();
+  const otp = $('otp').value;
   $('auth').reset();
   if (!password || session) return;
-  session={abort:new AbortController()};
-  run(async s=>{
-    const grant=await api(s,'login',{otp},password);
-    if (session!==s) return;
-    const remaining=grant.expiresAt-grant.now;
-    if (!grant.ok || !grant.session || !(remaining>0 && remaining<=3600000)) throw new Error();
-    s.token=grant.session;
-    timer=setTimeout(()=>exit('管理会话已到期，请重新登录。'),remaining);
+  session = {abort: new AbortController()};
+  run(async s => {
+    const grant = await api(s, 'login', {otp}, password);
+    if (session !== s) return;
+    const remaining = grant.expiresAt - grant.now;
+    if (!grant.ok || !grant.session || !(remaining > 0 && remaining <= 3600000)) throw new Error();
+    s.token = grant.session;
+    timer = setTimeout(() => exit('管理会话已到期，请重新登录。'), remaining);
     await refresh(s);
-    if (s!==session) return;
-    $('login').hidden=true;
-    $('dashboard').hidden=$('logout').hidden=false;
+    if (s !== session) return;
+    $('login').hidden = true;
+    $('topbar').hidden = $('dashboard').hidden = $('logout').hidden = false;
   });
 };
-$('grant').onsubmit=e=>{
+
+$('grant').onsubmit = e => {
   e.preventDefault();
   if (!session || !applyReady(session)) return;
-  run(s=>issue(s,'issue',{label:$('label').value.trim(),ttlSeconds:$('ttl').valueAsNumber,
-    maxConnections:$('limit').valueAsNumber,rateKbps:$('rate').valueAsNumber,publicKeyHex:$('pub').value.trim().toLowerCase()}));
+  run(s => issue(s, 'issue', {
+    label: $('label').value.trim(),
+    ttlSeconds: $('ttl').valueAsNumber,
+    maxConnections: $('limit').valueAsNumber,
+    rateKbps: $('rate').valueAsNumber,
+    publicKeyHex: $('pub').value.trim().toLowerCase()
+  }));
 };
-$('edit').onsubmit=e=>{
+
+$('edit').onsubmit = e => {
   e.preventDefault();
   if (!session?.edit) return;
-  const {id,action}=session.edit;
-  if (!confirm(labels.get(action)+' '+id+'？可能影响现有连接。')) return;
-  run(async s=>{
-    if (action==='rotate') return issue(s,action,{id,graceSeconds:$('grace').valueAsNumber});
-    await api(s,action,{id,maxConnections:$('newLimit').valueAsNumber,rateKbps:$('newRate').valueAsNumber});
-    if (session!==s) return;
+  const {id, action} = session.edit;
+  if (!confirm(labels.get(action) + ' ' + id + '？可能影响现有连接。')) return;
+  run(async s => {
+    if (action === 'rotate') return issue(s, action, {id, graceSeconds: $('grace').valueAsNumber});
+    await api(s, action, {id, maxConnections: $('newLimit').valueAsNumber, rateKbps: $('newRate').valueAsNumber});
+    if (session !== s) return;
     closeEdit();
     await refresh(s);
   });
 };
-$('cancel').onclick=()=>{closeEdit();if(session) controls(session);};
-$('refresh').onclick=()=>run(refresh);
-$('clear').onclick=()=>{clearToken();if(session) controls(session);};
-$('copy').onclick=async()=>{
-  const value=$('token').value;
+
+$('cancel').onclick = () => { closeEdit(); if (session) controls(session); };
+$('refresh').onclick = () => run(refresh);
+$('clear').onclick = () => { clearToken(); if (session) controls(session); };
+$('copy').onclick = async () => {
+  const value = $('token').value;
   if (!value) return;
   try {
     await navigator.clipboard.writeText(value);
-    if ($('token').value===value) text('copied','已复制，清除页面不会清空剪贴板。');
+    if ($('token').value === value) text('copied', '已复制，清除页面显示不会清空剪贴板。');
   } catch {
-    if ($('token').value===value) { $('token').select();text('copied','请手动复制已选中的密钥。'); }
+    if ($('token').value === value) { $('token').select(); text('copied', '请手动复制已选中的密钥。'); }
   }
 };
-$('mode').onclick=()=>run(async s=>{
-  if (!confirm(s.deviceOnly?'所有共享密钥持有者都可重新接入，确认？':'请先确认两端均已配置独立设备密钥，继续？')) return;
-  await api(s,'mode',{deviceOnly:!s.deviceOnly});
+$('mode').onclick = () => run(async s => {
+  if (!confirm(s.deviceOnly ? '所有共享密钥持有者都可重新接入，确认？' : '请先确认两端均已配置独立设备密钥，继续？')) return;
+  await api(s, 'mode', {deviceOnly: !s.deviceOnly});
   await refresh(s);
 });
-$('logout').onclick=()=>{
-  if (session?.token) api({token:session.token,abort:new AbortController()},'logout',{}).catch(()=>{});
+$('logout').onclick = () => {
+  if (session?.token) api({token: session.token, abort: new AbortController()}, 'logout', {}).catch(() => {});
   exit();
 };
-window.addEventListener('pagehide',()=>exit());
+window.addEventListener('pagehide', () => exit());
 </script>
 </body>
 </html>
