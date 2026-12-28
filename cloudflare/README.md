@@ -103,6 +103,8 @@ npm run import-code -- https://kuku-relay.example.workers.dev
 - `GET /healthz` 只检查入口和密钥配置，不调用 Durable Objects。`npm run deploy` 从仓库的 `VERSION` 和 CI 提交号注入 `version`、`revision`（前 12 位），缺少信息时显示 `unknown`。二者与协议版本 `protocol_version` 无关。
 - `GET /v1/diag/ready` 需要认证，建议用 `X-Kuku-Relay-Key` 请求头。它并行读取独立测试房间和实际目录的保留键，分别返回 `rooms`、`directory` 的 `ok`、`timeout` 或 `error`。两项正常返回 200，任一失败或超过 1.5 秒返回 503。探针单独限流，同一实例可复用结果 5 秒。它不验证设备配对或端到端传输。
 
+节点池 V2 将有效的主机 RTT 最大值统一为 30,000 毫秒，超出时按上限记录，不误判为缺失或低延迟。客户端对健康信令每约 17 秒错峰续报，目录存活时间仍为 40 秒。监控页面的动态评分与熔断状态由各客户端本地维护，不要求 Worker 额外轮询。
+
 ## 实现与边界
 
 - 入口支持共享密钥（UTF-8 8～256 字节）。优先读取 `?token=`，其次是 Bearer 和 `X-Kuku-Relay-Key`。建议使用请求头，防止 URL 日志保存密钥。受保护的非隧道入口和认证失败的 HTTP 隧道请求按来源 IP、边缘位置限制为每 60 秒 120 次。隧道的每次 HTTP 操作均需鉴权，合法流量不消耗该准入配额。

@@ -4,6 +4,17 @@ use tokio::time::timeout;
 
 const KEY: &str = "test-only-temporary-key";
 
+#[test]
+fn pool_rtt_hints_clamp_slow_samples_without_treating_them_as_missing() {
+    let mut hints = RelayExtBag::default();
+    for rtt in [30_000, 45_000, 90_000] {
+        hints.set_pool_hints(None, Some(rtt));
+        assert_eq!(hints.get("host_rtt_ms"), Some(&serde_json::json!(30_000)));
+    }
+    hints.set_pool_hints(None, Some(0));
+    assert!(hints.get("host_rtt_ms").is_none());
+}
+
 fn private_node(limit: usize) -> Arc<RelayState> {
     RelayState::new(RelayConfig {
         access_key: Some(KEY.into()),

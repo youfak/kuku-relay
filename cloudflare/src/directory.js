@@ -16,7 +16,7 @@ const normalize = (value) => value.replace(/[\s-]/gu, '');
 const text = (value) => typeof value === 'string' ? value.trim() : '';
 const validId = (value) => !!value && bytes(value) <= 128 && !/\p{C}/u.test(value);
 const list = (items = [], max = 64) => Array.isArray(items) && items.length <= max;
-const boundedRtt = ms => Number.isInteger(ms) && ms >= 1 && ms <= 60_000 ? ms : undefined;
+const boundedRtt = ms => Number.isSafeInteger(ms) && ms > 0 ? Math.min(ms, 30_000) : undefined;
 
 // 与客户端 preflight.rs 的 from_wire_str 和 cloud.rs 的解码范围一致。
 const NAT_KINDS = new Set([

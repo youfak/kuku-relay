@@ -381,8 +381,8 @@ impl RelayExtBag {
         if let Some(percent) = load && self.len() < MAX_EXT_KEYS_PER_MAP {
             self.0.insert("relay_load_percent".into(), percent.min(100).into());
         }
-        if let Some(ms @ 1..=60_000) = host_rtt && self.len() < MAX_EXT_KEYS_PER_MAP {
-            self.0.insert("host_rtt_ms".into(), ms.into());
+        if let Some(ms @ 1..) = host_rtt && self.len() < MAX_EXT_KEYS_PER_MAP {
+            self.0.insert("host_rtt_ms".into(), ms.min(30_000).into());
         }
     }
 

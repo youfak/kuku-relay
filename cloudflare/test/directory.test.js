@@ -91,6 +91,16 @@ function exchange(ws, type, payload) {
   return reply;
 }
 
+test('节点池将超慢的主机 RTT 限制到 30 秒，过期样本不当作低延迟', async t => {
+  const mf = await start(t);
+  const device_id = 'slow-host';
+  for (const [rtt, expected] of [[30_000, 30_000], [45_000, 30_000], [90_000, 30_000]]) {
+    assert.equal((await post(mf, 'announce', { device_id, relay_rtt_ms: rtt })).status, 200);
+    const info = await (await post(mf, 'punch', { target: device_id })).json();
+    assert.equal(info.host_rtt_ms, expected);
+  }
+});
+
 test('signal 注册和心跳只更新本连接的地址，休眠后定向查询不泄露扩展字段', async t => {
   const mf = await start(t);
   const ws = await signal(mf);
