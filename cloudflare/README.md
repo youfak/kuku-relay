@@ -85,6 +85,8 @@ npm run import-code -- https://kuku-relay.example.workers.dev
 
 ### 与原生 VPS 混合使用
 
+VPS 使用独立的 [Docker / GHCR 发布与回滚流程](../README.zh-CN.md#docker--ghcrvps)，镜像为 `ghcr.io/youfak/kuku-relay:latest`。发布镜像不会部署 Worker，也不会更新已运行的 VPS。可选的[原生管理面板](../docs/native-admin.md)仅在 `self-hosted` 模式显式设置独立的 `KUKU_ADMIN_KEY`（32–256 个可见 ASCII 字符）后启用，可选 `KUKU_ADMIN_TOTP_SECRET`，通过 HTTPS 访问 `/admin`。Worker 与 VPS 的配置、凭据和设备授权各自独立，不自动同步。
+
 Worker 入口始终使用 WSS。在原生客户端中优先为各 VPS 设置带 TLS 的地址；确需使用已保存的明文 WS 时，在可信网络内逐节点授权，再显式选择「WS + WSS」并确认。该策略只影响客户端，不会让 Worker 监听明文协议。旧节点可继续参与发现。新节点在定向查询中用 `relay_load_kind` 标记负载口径：Worker 返回 `signal_slots`，原生服务返回 `session_slots`。两者都不是实测 CPU 或带宽。
 
 ## 节点管理面板

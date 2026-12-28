@@ -1,20 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-IMAGE_NAME="${KUKU_RELAY_IMAGE:-kuku-relay:latest}"
-GHCR_IMAGE="ghcr.io/kukuvm/kuku-relay:latest"
-REPO_SLUG="${KUKU_RELAY_REPO:-kukuvm/kuku-relay}"
-MIRROR_BASE="${KUKU_RELAY_MIRROR:-https://downloads.kukuvm.com/kuku-relay}"
-MIRROR_BASE="${MIRROR_BASE%/}"
+set +x
+IMAGE_NAME="${KUKU_RELAY_IMAGE:-ghcr.io/youfak/kuku-relay:latest}"
 CONTAINER_NAME="${KUKU_RELAY_CONTAINER:-kuku-relay}"
 STATE_VOLUME="${KUKU_RELAY_VOLUME:-kuku-relay-state}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)"
 
-USE_PULL=0
+USE_PULL=1
+UPGRADE=0
 LOCAL_ONLY=0
 UNINSTALL_MODE=0
-KEEP_DATA=0
 PURGE_IMAGE=0
 CLI_SELF_HOSTED=0
 CLI_NO_AUTO_UPDATE=0
@@ -22,6 +19,7 @@ CLI_PORT=""
 CLI_PUBLIC_PORT=""
 CLI_PUBLIC_IP=""
 CLI_KEY=""
+SHOW_KEY=0
 CLI_ENROLL_TOKEN=""
 CLI_CLOUD_URL=""
 CLI_TLS_CERT_DIR=""
@@ -37,10 +35,12 @@ while [[ $# -gt 0 ]]; do
     --tls-cert-dir) CLI_TLS_CERT_DIR="${2:-}"; shift 2 ;;
     --self-hosted) CLI_SELF_HOSTED=1; shift ;;
     --no-auto-update) CLI_NO_AUTO_UPDATE=1; shift ;;
-    --pull|--upgrade) USE_PULL=1; shift ;;
+    --pull) USE_PULL=1; shift ;;
+    --upgrade) UPGRADE=1; shift ;;
+    --build) USE_PULL=0; shift ;;
     --local) LOCAL_ONLY=1; shift ;;
     --uninstall|--remove|--down) UNINSTALL_MODE=1; shift ;;
-    --keep-data|--keep-config) KEEP_DATA=1; shift ;;
+    --keep-data|--keep-config) shift ;;
     --purge|--purge-image) PURGE_IMAGE=1; shift ;;
     --help|-h)
       cat <<'EOF'
@@ -50,19 +50,25 @@ Options:
   --port, -p <PORT>          Host/container TCP+UDP listen port
   --public-port <EXT_PORT>   External NAT mapped port shown in Server URL (defaults to --port)
   --public-ip <HOST>         Explicit public IP or domain name shown in Server URL
-  --self-hosted              Run/switch strictly into Private Self-Hosted Mode (clears contributed state)
+  --self-hosted              Run/switch strictly into Private Self-Hosted Mode (preserves volume)
   --key, -k <ACCESS_KEY>     Shared Access Key >= 8 chars for Self-Hosted Mode (default: auto-generated)
   --enroll-token <TOKEN>     Single-use enrollment token for Community Contributed Mode (-v kuku-relay-state:/data)
   --cloud-url <URL>          Control plane URL for --enroll-token (default: https://control-remote.kukuvm.com)
   --tls-cert-dir <HOST_DIR>  Mount host TLS cert directory read-only to /certs with 30s auto hot-reload
   --no-auto-update           Lock auto-update OFF inside container (-e RELAY_AUTO_UPDATE=false)
-  --pull, --upgrade          Pull latest image from ghcr.io/kukuvm/kuku-relay:latest (auto-falls back to verified binary image on failure)
+  --pull                     Pull KUKU_RELAY_IMAGE (default: ghcr.io/youfak/kuku-relay:latest)
+  --build                    Explicitly build the local Dockerfile instead of pulling
+  --upgrade                  Replace an existing non-Compose container; provide all original settings
   --local                    Prefer local LAN IP instead of querying public IP
   --uninstall, --remove, --down
-                             Stop and remove Docker container kuku-relay and state volume kuku-relay-state
+                             Stop and remove the container only (volume retained)
   --keep-data                With --uninstall, preserve Docker volume kuku-relay-state
   --purge-image              With --uninstall, also remove local Docker image(s)
   --help, -h                 Show help
+
+Optional management: KUKU_ADMIN_KEY, KUKU_ADMIN_TOTP_SECRET, KUKU_ADMIN_SESSION_SECONDS,
+KUKU_ADMIN_STATE_FILE (default /data/admin.json). Use docker-manage.sh for Compose.
+Use environment variables instead of passing secrets on the command line.
 EOF
       exit 0
       ;;
@@ -76,36 +82,33 @@ if [[ ! "$CONTAINER_NAME" =~ $DOCKER_NAME_RE ]] || [[ ! "$STATE_VOLUME" =~ $DOCK
   exit 1
 fi
 
+die() { echo "ERROR: $*" >&2; exit 1; }
+[[ "$USE_PULL" == 1 ]] || IMAGE_NAME="${KUKU_RELAY_IMAGE:-kuku-relay:local}"
+[[ "$IMAGE_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*(@sha256:[a-f0-9]{64})?$ ]] || die "Invalid Docker image reference."
+docker info >/dev/null || die "Docker CLI or daemon unavailable."
+EXISTING="$(docker ps -aq --no-trunc --filter "name=^/${CONTAINER_NAME}$")"
+if [[ -n "$EXISTING" ]]; then
+  [[ "$EXISTING" =~ ^[0-9a-f]{64}$ ]] || die "Expected a single Docker container."
+  [[ "$(docker inspect --format '{{.Name}}' "$EXISTING")" == "/$CONTAINER_NAME" ]] || die "Unexpected container name."
+  project="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$EXISTING")"
+  [[ -z "$project" || "$project" == '<no value>' ]] || die "Compose-managed container; use docker-manage.sh."
+fi
+
 if [[ "$UNINSTALL_MODE" -eq 1 ]]; then
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "ERROR: docker CLI not found." >&2
-    exit 1
-  fi
   REMOVED_ANY=0
-  if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq "$CONTAINER_NAME"; then
-    docker rm -f "$CONTAINER_NAME" >/dev/null
+  if [[ -n "$EXISTING" ]]; then
+    docker rm -f "$EXISTING" >/dev/null
     echo "Removed Docker container: ${CONTAINER_NAME}"
     REMOVED_ANY=1
   fi
-  if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
-    if [[ "$KEEP_DATA" -eq 1 ]]; then
-      echo "Preserved Docker volume (--keep-data): ${STATE_VOLUME}"
-    else
-      docker volume rm "$STATE_VOLUME" >/dev/null
-      echo "Removed Docker volume: ${STATE_VOLUME}"
-      REMOVED_ANY=1
-    fi
-  fi
-  if [[ "$PURGE_IMAGE" -eq 1 ]]; then
-    for img in "$GHCR_IMAGE" "$IMAGE_NAME"; do
-      if docker image inspect "$img" >/dev/null 2>&1; then
-        docker image rm "$img" >/dev/null 2>&1 && echo "Removed Docker image: ${img}" || true
-        REMOVED_ANY=1
-      fi
-    done
+  echo "Docker state volume is retained: ${STATE_VOLUME}"
+  if [[ "$PURGE_IMAGE" -eq 1 ]] && docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
+    docker image rm "$IMAGE_NAME" >/dev/null
+    echo "Removed Docker image: $IMAGE_NAME"
+    REMOVED_ANY=1
   fi
   if [[ "$REMOVED_ANY" -eq 0 ]]; then
-    echo "No kuku-relay Docker container or volume found."
+    echo "No kuku-relay Docker container found."
   else
     echo "kuku-relay Docker uninstall complete."
   fi
@@ -203,10 +206,6 @@ detect_default_ip() {
   echo "127.0.0.1"
 }
 
-pick_random_high_port() {
-  echo $((10000 + RANDOM % 40001))
-}
-
 generate_key() {
   if command -v openssl >/dev/null 2>&1; then
     echo "kuku_$(openssl rand -hex 16)"
@@ -233,188 +232,14 @@ build_import_code() {
   printf 'kuku-relay://v1/%s' "$b64"
 }
 
-sha256_file() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
-  else
-    openssl dgst -sha256 "$1" | awk '{print $NF}'
+if [[ -n "$EXISTING" ]]; then
+  [[ "$UPGRADE" == 1 ]] || die "Container exists; reapply original settings and pass --upgrade explicitly."
+  previous="${CONTAINER_NAME}.previous"
+  if docker inspect --type container "$previous" >/dev/null 2>&1; then
+    die "Previous container already exists. Inspect it before continuing."
   fi
-}
-
-detect_linux_container_arch() {
-  local raw_arch=""
-  raw_arch="$(docker info --format '{{.Architecture}}' 2>/dev/null || uname -m)"
-  case "$raw_arch" in
-    x86_64|amd64) echo "linux-x86_64" ;;
-    aarch64|arm64) echo "linux-aarch64" ;;
-    *) echo "unsupported:${raw_arch}" ;;
-  esac
-}
-
-version_gt() {
-  local a="${1#v}" b="${2#v}"
-  [[ -n "$a" && -n "$b" && "$a" != "$b" ]] || return 1
-  local IFS=.
-  local -a va=($a) vb=($b)
-  local i len="${#va[@]}"
-  (( ${#vb[@]} > len )) && len="${#vb[@]}"
-  for ((i = 0; i < len; i++)); do
-    local na="${va[i]:-0}" nb="${vb[i]:-0}"
-    na="${na%%[^0-9]*}"
-    nb="${nb%%[^0-9]*}"
-    na="${na:-0}"
-    nb="${nb:-0}"
-    if (( 10#$na > 10#$nb )); then return 0; fi
-    if (( 10#$na < 10#$nb )); then return 1; fi
-  done
-  return 1
-}
-
-build_image_from_verified_binary() {
-  local target_tag="$1"
-  local plat ctx_dir gh_url mirror_url src_url next_url exp_sha act_sha sha_re downloaded=0
-  local gh_json="" gh_ver="" mir_json="" mir_ver="" source_pref=""
-  local -a src_candidates
-  local idx
-  plat="$(detect_linux_container_arch)"
-  if [[ "$plat" == unsupported:* ]]; then
-    echo "ERROR: Unsupported container architecture (${plat}) for prebuilt binary fallback." >&2
-    return 1
-  fi
-  sha_re='^[0-9a-f]{64}$'
-  ctx_dir="$(mktemp -d)"
-  trap 'rm -rf "${ctx_dir:-}"' RETURN
-
-  gh_url="https://github.com/${REPO_SLUG}/releases/latest/download/kuku-relay-${plat}"
-  mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
-  src_candidates=("$gh_url" "$mirror_url")
-
-  source_pref="$(printf '%s' "${KUKU_RELAY_SOURCE:-auto}" | tr '[:upper:]' '[:lower:]')"
-  if [[ "$source_pref" == "mirror" ]]; then
-    src_candidates=("$mirror_url" "$gh_url")
-  elif [[ "$source_pref" != "github" ]]; then
-    gh_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
-    gh_ver="$(printf '%s' "$gh_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-    if [[ -z "$gh_ver" ]]; then
-      echo "GitHub Releases API unreachable; preferring official mirror (${MIRROR_BASE}) first." >&2
-      src_candidates=("$mirror_url" "$gh_url")
-    else
-      mir_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "${MIRROR_BASE}/version.json" 2>/dev/null || true)"
-      mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      if [[ -z "$mir_ver" ]]; then
-        mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      fi
-      if [[ -n "$mir_ver" ]] && version_gt "$mir_ver" "$gh_ver"; then
-        echo "Official mirror (${mir_ver}) is newer than GitHub Releases (${gh_ver}); preferring mirror first." >&2
-        src_candidates=("$mirror_url" "$gh_url")
-      fi
-    fi
-  fi
-
-  for ((idx = 0; idx < ${#src_candidates[@]}; idx++)); do
-    src_url="${src_candidates[$idx]}"
-    next_url=""
-    if (( idx + 1 < ${#src_candidates[@]} )); then
-      next_url="${src_candidates[$((idx + 1))]}"
-      [[ "$next_url" == "$src_url" ]] && next_url=""
-    fi
-
-    echo "Downloading verified static binary (${src_url})..."
-    if curl -fsSL --connect-timeout 8 --max-time 180 --speed-time 20 --speed-limit 1024 "$src_url" -o "${ctx_dir}/kuku-relay" 2>/dev/null \
-      && curl -fsSL --connect-timeout 8 --max-time 30 "${src_url}.sha256" -o "${ctx_dir}/kuku-relay.sha256" 2>/dev/null; then
-      exp_sha="$(awk '{print $1}' "${ctx_dir}/kuku-relay.sha256" | tr '[:upper:]' '[:lower:]' | head -n 1)"
-      act_sha="$(sha256_file "${ctx_dir}/kuku-relay" | tr '[:upper:]' '[:lower:]')"
-      if [[ ! "$exp_sha" =~ $sha_re ]]; then
-        echo "WARN: Invalid .sha256 format from ${src_url}.sha256; rejecting." >&2
-        if [[ -n "$next_url" ]]; then
-          echo "Falling back to ${next_url} ..." >&2
-          continue
-        fi
-        echo "ERROR: Mandatory SHA-256 verification failed (invalid checksum manifest). Aborting." >&2
-        return 1
-      fi
-      if [[ "$exp_sha" != "$act_sha" ]]; then
-        echo "ERROR: SHA-256 mismatch for ${src_url} (expected ${exp_sha}, got ${act_sha}). Aborting." >&2
-        return 1
-      fi
-      echo "SHA-256 verified (${act_sha})."
-      downloaded=1
-      break
-    fi
-    if [[ -n "$next_url" ]]; then
-      echo "Source ${src_url} unreachable or not yet published; falling back to ${next_url} ..." >&2
-    fi
-  done
-
-  if [[ "$downloaded" -ne 1 ]]; then
-    echo "ERROR: Failed to download and verify kuku-relay-${plat} from GitHub Releases and ${MIRROR_BASE}." >&2
-    return 1
-  fi
-
-  chmod 0755 "${ctx_dir}/kuku-relay"
-  cat > "${ctx_dir}/Dockerfile" <<'EOF'
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --home /app --create-home kuku \
-    && mkdir -p /data /certs /opt/kuku-relay/bin \
-    && chown -R kuku:kuku /data /certs /opt/kuku-relay/bin \
-    && chmod 0750 /data /certs /opt/kuku-relay/bin
-WORKDIR /app
-COPY --chown=kuku:kuku kuku-relay /opt/kuku-relay/bin/kuku-relay
-RUN chmod 0755 /opt/kuku-relay/bin/kuku-relay \
-    && ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
-USER kuku
-ENV RELAY_HOST=0.0.0.0 \
-    RELAY_PORT=17690 \
-    RELAY_PUBLIC_IP= \
-    RELAY_MODE= \
-    RELAY_AUTO_UPDATE= \
-    KUKU_RELAY_KEY= \
-    KUKU_RELAY_PUBKEY= \
-    KUKU_ENROLL_TOKEN= \
-    KUKU_CLOUD_URL= \
-    RELAY_STATE_FILE= \
-    RELAY_TLS_CERT_DIR= \
-    RELAY_TLS_CERT= \
-    RELAY_TLS_KEY=
-EXPOSE 17690/tcp 17690/udp
-HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${RELAY_PORT:-17690}/healthz" || exit 1
-ENTRYPOINT ["/opt/kuku-relay/bin/kuku-relay"]
-EOF
-  echo "Building runtime Docker image ${target_tag} from verified binary..."
-  docker build -t "$target_tag" "$ctx_dir"
-  rm -rf "$ctx_dir"
-  trap - RETURN
-}
-
-if [[ "$USE_PULL" -eq 1 ]] || [[ ! -f "${REPO_ROOT}/Dockerfile" ]]; then
-  IMAGE_NAME="$GHCR_IMAGE"
-  echo "Pulling ${IMAGE_NAME}..."
-  PULL_ERR=""
-  if ! PULL_ERR="$(docker pull "$IMAGE_NAME" 2>&1)"; then
-    echo "$PULL_ERR" >&2
-    if printf '%s' "$PULL_ERR" | grep -qiE 'unauthorized|denied'; then
-      echo "WARN: GHCR pull returned unauthorized (ghcr.io/kukuvm/kuku-relay may be private or local Docker has stale ghcr.io credentials; try 'docker logout ghcr.io')." >&2
-    else
-      echo "WARN: Failed to pull ${IMAGE_NAME}." >&2
-    fi
-    if [[ -f "${REPO_ROOT}/Dockerfile" && "$USE_PULL" -eq 0 ]]; then
-      IMAGE_NAME="${KUKU_RELAY_IMAGE:-kuku-relay:latest}"
-      echo "Falling back to local Dockerfile build (${IMAGE_NAME})..."
-      docker build -t "$IMAGE_NAME" "$REPO_ROOT"
-    else
-      IMAGE_NAME="${KUKU_RELAY_IMAGE:-kuku-relay:latest}"
-      echo "Falling back to building ${IMAGE_NAME} from SHA-256 verified release binary..."
-      build_image_from_verified_binary "$IMAGE_NAME"
-    fi
-  fi
-else
-  echo "Building Docker image ${IMAGE_NAME}..."
-  docker build -t "$IMAGE_NAME" "$REPO_ROOT"
+  mounted="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$EXISTING")"
+  [[ -z "$mounted" || "$mounted" == "$STATE_VOLUME" ]] || die "A different /data volume is attached."
 fi
 
 ENV_RELAY_MODE="$(printf '%s' "${RELAY_MODE:-}" | tr '[:upper:]' '[:lower:]')"
@@ -428,24 +253,12 @@ if [[ "$FORCE_SELF_HOSTED" -eq 0 ]]; then
   REQ_ENROLL_TOKEN="${CLI_ENROLL_TOKEN:-${KUKU_ENROLL_TOKEN:-${KUKU_ENROLLMENT_TOKEN:-}}}"
 fi
 
-# Detect whether an existing container was running in Contributed Mode when doing --upgrade without explicit flags
-EXISTING_CONTRIB=0
-if [[ "$FORCE_SELF_HOSTED" -eq 0 && -z "$REQ_ENROLL_TOKEN" && -z "$CLI_KEY" && -z "${KUKU_RELAY_KEY:-}" && -z "${SELF_HOSTED_ACCESS_KEY:-}" ]]; then
-  if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
-    if docker run --rm -v "${STATE_VOLUME}:/data:ro" --entrypoint test "$IMAGE_NAME" -f /data/contributed-state.json >/dev/null 2>&1; then
-      EXISTING_CONTRIB=1
-    fi
-  fi
-fi
-
 TARGET_MODE="self-hosted"
-if [[ "$FORCE_SELF_HOSTED" -eq 1 ]]; then
-  TARGET_MODE="self-hosted"
-elif [[ -n "$REQ_ENROLL_TOKEN" || "$EXISTING_CONTRIB" -eq 1 ]]; then
+if [[ "$FORCE_SELF_HOSTED" -eq 0 && ( -n "$REQ_ENROLL_TOKEN" || "$ENV_RELAY_MODE" == contributed ) ]]; then
   TARGET_MODE="contributed"
 fi
 
-PORT="${CLI_PORT:-${RELAY_PORT:-$(pick_random_high_port)}}"
+PORT="${CLI_PORT:-${RELAY_PORT:-17690}}"
 validate_port "$PORT" "listen port"
 
 PUBLIC_PORT="${CLI_PUBLIC_PORT:-${RELAY_PUBLIC_PORT:-$PORT}}"
@@ -469,11 +282,12 @@ fi
 # 先检查配置。非交互部署不能依靠容器日志取回临时密钥。
 if [[ "$TARGET_MODE" == "self-hosted" ]]; then
   ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-}}}"
-  if [[ -z "$ACCESS_KEY" && ! -t 1 ]]; then
-    echo "ERROR: Set KUKU_RELAY_KEY for non-interactive installation." >&2
-    exit 1
+  if [[ -z "$ACCESS_KEY" ]]; then
+    [[ -t 1 && -z "$EXISTING" ]] || die "Set KUKU_RELAY_KEY for upgrades or unattended installation."
+    ACCESS_KEY="$(generate_key)"
+    SHOW_KEY=1
   fi
-  ACCESS_KEY="${ACCESS_KEY:-$(generate_key)}"
+  [[ -z "${KUKU_ADMIN_KEY:-}" || "$ACCESS_KEY" != "$KUKU_ADMIN_KEY" ]] || die "Use a separate admin key."
   validate_access_key "$ACCESS_KEY"
 else
   validate_cloud_url "$CLOUD_URL"
@@ -482,70 +296,96 @@ else
   fi
 fi
 
-if docker ps -a --format '{{.Names}}' | grep -Fxq "$CONTAINER_NAME"; then
-  echo "Replacing existing container ${CONTAINER_NAME}..."
-  docker rm -f "$CONTAINER_NAME" >/dev/null
+if [[ -n "${KUKU_ADMIN_KEY:-}${KUKU_ADMIN_TOTP_SECRET:-}" ]]; then
+  [[ "$TARGET_MODE" == self-hosted ]] || die "Admin requires self-hosted mode."
+  validate_admin_key() {
+    local LC_ALL=C
+    (( ${#1} >= 32 && ${#1} <= 256 )) && [[ "$1" =~ ^[[:graph:]]+$ && "$1" != krd_* && "$1" != krb_* ]]
+  }
+  validate_admin_key "${KUKU_ADMIN_KEY:-}" || die "Invalid admin key; use 32-256 printable non-space ASCII characters."
+  seconds="${KUKU_ADMIN_SESSION_SECONDS:-900}"
+  [[ "$seconds" =~ ^[0-9]{2,4}$ ]] && (( 10#$seconds >= 60 && 10#$seconds <= 3600 )) || die "Admin session must be 60..3600 seconds."
 fi
 
-DOCKER_ARGS=(
-  -d
-  --name "$CONTAINER_NAME"
-  --restart unless-stopped
-  --security-opt no-new-privileges:true
-  --cap-drop ALL
-  -p "${PORT}:${PORT}/tcp"
-  -p "${PORT}:${PORT}/udp"
-  -e RELAY_HOST=0.0.0.0
-  -e RELAY_PORT="$PORT"
-  -e RELAY_PUBLIC_PORT="$PUBLIC_PORT"
-  -e RELAY_PUBLIC_IP="$PUBLIC_IP"
-)
+# 切换之前验证镜像版本，拉取失败时保留现有容器，绝不自动切换发布者。
+if [[ "$USE_PULL" == 1 ]]; then
+  docker pull "$IMAGE_NAME"
+else
+  [[ -f "$REPO_ROOT/Dockerfile" && -s "$REPO_ROOT/VERSION" ]] || die "Run --build from the repository."
+  revision="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+  docker build -t "$IMAGE_NAME" --build-arg "KUKU_RELAY_BUILD_VERSION=$(tr -d '\r\n' < "$REPO_ROOT/VERSION")" \
+    --build-arg "KUKU_RELAY_REVISION=$revision" "$REPO_ROOT"
+fi
+image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE_NAME")"
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || die "Invalid image ID."
+version=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true "$image_id" --version)
+[[ "$version" =~ ^kuku-relay\ [0-9]+(\.[0-9]+){2,3}$ ]] || die "Version probe failed."
+echo "Verified $version ($image_id)."
 
+DOCKER_ARGS=(
+  --restart unless-stopped --stop-timeout 30
+  --security-opt no-new-privileges:true --cap-drop ALL
+  -p "${PORT}:${PORT}/tcp" -p "${PORT}:${PORT}/udp" -v "${STATE_VOLUME}:/data"
+  -e RELAY_HOST=0.0.0.0 -e RELAY_PORT="$PORT" -e RELAY_PUBLIC_PORT="$PUBLIC_PORT"
+  -e RELAY_PUBLIC_IP="$PUBLIC_IP" -e RELAY_MODE="$TARGET_MODE"
+  -e RELAY_MAX_CONNECTIONS -e RELAY_MAX_SESSIONS -e RELAY_SHUTDOWN_GRACE
+  -e RELAY_TLS_ONLY -e RELAY_TRUST_PROXY -e RELAY_PROXY_TLS -e RELAY_PUBLIC_URL
+  -e KUKU_ADMIN_KEY -e KUKU_ADMIN_TOTP_SECRET -e KUKU_ADMIN_SESSION_SECONDS
+  -e KUKU_ADMIN_STATE_FILE="${KUKU_ADMIN_STATE_FILE:-/data/admin.json}"
+)
 if [[ "$TARGET_MODE" == "contributed" ]]; then
-  if [[ -n "$REQ_ENROLL_TOKEN" ]]; then
-    # Clear stale credentials in volume when explicitly enrolling with a new single-use token
-    if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
-      docker run --rm -v "${STATE_VOLUME}:/data" --entrypoint rm "$IMAGE_NAME" -f /data/contributed-state.json >/dev/null 2>&1 || true
-    fi
-    DOCKER_ARGS+=(-e KUKU_ENROLL_TOKEN)
-  fi
-  DOCKER_ARGS+=(
-    -v "${STATE_VOLUME}:/data"
-    -e RELAY_MODE=contributed
-    -e KUKU_CLOUD_URL="$CLOUD_URL"
-    -e RELAY_STATE_FILE=/data/contributed-state.json
-  )
+  DOCKER_ARGS+=(-e KUKU_ENROLL_TOKEN -e KUKU_CLOUD_URL="$CLOUD_URL" -e RELAY_STATE_FILE=/data/contributed-state.json)
   if [[ "$CLI_NO_AUTO_UPDATE" -eq 1 || "${RELAY_AUTO_UPDATE:-}" == "false" || "${RELAY_AUTO_UPDATE:-}" == "0" ]]; then
     DOCKER_ARGS+=(-e RELAY_AUTO_UPDATE=false)
   fi
 else
-  if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
-    docker run --rm -v "${STATE_VOLUME}:/data" --entrypoint rm "$IMAGE_NAME" -f /data/contributed-state.json >/dev/null 2>&1 || true
-  fi
-  DOCKER_ARGS+=(
-    -e RELAY_MODE=self-hosted
-    -e KUKU_RELAY_KEY
-  )
+  DOCKER_ARGS+=(-e KUKU_RELAY_KEY)
 fi
-
 if [[ -n "$HOST_TLS_CERT_DIR" ]]; then
   DOCKER_ARGS+=(-v "${HOST_TLS_CERT_DIR}:/certs:ro" -e RELAY_TLS_CERT_DIR=/certs)
 fi
 
-KUKU_RELAY_KEY="${ACCESS_KEY:-}" KUKU_ENROLL_TOKEN="$REQ_ENROLL_TOKEN" \
-  docker run "${DOCKER_ARGS[@]}" "$IMAGE_NAME" >/dev/null
-
-HEALTH_OK=0
-for _ in $(seq 1 30); do
-  if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
-    HEALTH_OK=1
-    break
+# create 成功后才停止旧容器；使用 ID 而不是名称清理本次创建的实例。
+new_id="$(KUKU_RELAY_KEY="${ACCESS_KEY:-}" KUKU_ENROLL_TOKEN="$REQ_ENROLL_TOKEN" \
+  docker create "${DOCKER_ARGS[@]}" --name "${CONTAINER_NAME}.candidate" "$image_id")"
+[[ "$new_id" =~ ^[0-9a-f]{64}$ ]] || die "Invalid candidate ID."
+if [[ -n "$EXISTING" ]]; then
+  if ! docker rename "$EXISTING" "$previous"; then
+    docker rm "$new_id" >/dev/null
+    die "Failed to reserve previous container."
   fi
-  sleep 0.25
-done
-if [[ "$HEALTH_OK" -ne 1 ]]; then
-  echo "ERROR: Relay did not pass its health check on port $PORT. Inspect the container locally." >&2
-  exit 1
+  if ! docker stop "$EXISTING" >/dev/null; then
+    docker rm "$new_id" >/dev/null
+    docker rename "$EXISTING" "$CONTAINER_NAME"
+    die "Failed to stop previous container."
+  fi
+fi
+
+start_and_check() {
+  docker rename "$new_id" "$CONTAINER_NAME" || return 1
+  docker start "$new_id" >/dev/null || return 1
+  local status
+  for ((i=0; i<45; i++)); do
+    status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$new_id")" || return 1
+    case "$status" in
+      healthy) return 0 ;;
+      starting) sleep 2 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+if ! start_and_check; then
+  docker rm -f "$new_id" >/dev/null
+  if [[ -n "$EXISTING" ]]; then
+    docker rename "$EXISTING" "$CONTAINER_NAME"
+    docker start "$EXISTING" >/dev/null
+    die "Health check failed; previous container restarted."
+  fi
+  die "Initial health check failed; data volume retained."
+fi
+if [[ -n "$EXISTING" ]]; then
+  docker rm "$EXISTING" >/dev/null
 fi
 
 echo "  Container       : ${CONTAINER_NAME}"
@@ -555,15 +395,15 @@ if [[ "$TARGET_MODE" == "self-hosted" ]]; then
   if [[ -n "${HOST_TLS_CERT_DIR:-}" ]] || [[ -n "${RELAY_TLS_CERT:-}${RELAY_TLS_CERT_PEM:-}" && -n "${RELAY_TLS_KEY:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
     WS_SCHEME="wss"
   fi
-  WS_URL="${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}"
+  WS_URL="${RELAY_PUBLIC_URL:-${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}}"
   PUBKEY_OPT="${KUKU_RELAY_PUBKEY:-${SELF_HOSTED_PUBKEY_HEX:-}}"
   echo "  WS URL          : ${WS_URL}"
-  if [[ -t 1 ]]; then
+  if [[ "$SHOW_KEY" == 1 && -t 1 ]]; then
     IMPORT_CODE="$(build_import_code "$WS_URL" "$ACCESS_KEY" "$PUBKEY_OPT")"
     echo "  Access Key      : ${ACCESS_KEY}"
     echo "  Import Code     : ${IMPORT_CODE}"
     echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
   fi
 fi
-echo "  Manage          : docker logs -f ${CONTAINER_NAME} | docker rm -f ${CONTAINER_NAME} && docker volume rm ${STATE_VOLUME}  # or bash scripts/docker-start.sh --uninstall"
+echo "  Manage          : docker logs -f ${CONTAINER_NAME}  # --uninstall retains ${STATE_VOLUME}"
 echo

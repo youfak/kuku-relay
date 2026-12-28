@@ -1,0 +1,10 @@
+# 默认拒绝，包括本地密钥、证书、构建产物、Git 元数据及 Worker 开发配置。
+**
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!VERSION
+!src/*.rs
+!src/**/*.rs
+!src/admin/ui.html

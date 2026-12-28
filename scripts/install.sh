@@ -4,11 +4,9 @@ set -euo pipefail
 # One-click installer, mode switcher & launcher for kuku-relay.
 # Supports both Private Self-Hosted Mode (--self-hosted / --key) and
 # Open-Source Community Contributed Mode (--enroll-token), with mandatory
-# SHA-256 verification and GitHub Releases -> official mirror fallback.
+# SHA-256 verification from the selected GitHub Release; never switch publishers.
 
-REPO_SLUG="${KUKU_RELAY_REPO:-kukuvm/kuku-relay}"
-MIRROR_BASE="${KUKU_RELAY_MIRROR:-https://downloads.kukuvm.com/kuku-relay}"
-MIRROR_BASE="${MIRROR_BASE%/}"
+REPO_SLUG="${KUKU_RELAY_REPO:-youfak/kuku-relay}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)"
 
@@ -64,8 +62,8 @@ while [[ $# -gt 0 ]]; do
       cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Downloads the verified release binary (GitHub Releases with automatic fallback to
-https://downloads.kukuvm.com/kuku-relay), verifies its 64-hex SHA-256 checksum,
+Downloads the release binary from the selected GitHub Releases repository only,
+verifies its 64-hex SHA-256 checksum,
 and starts or switches kuku-relay in Private Self-Hosted or Community Contributed mode.
 
 Options:
@@ -87,7 +85,7 @@ Options:
   --build-from-source        Compile locally with cargo instead of downloading release binary
   --save-env <PATH>          Save configuration to an env file (mode 0600)
   --uninstall, --remove      Stop and remove kuku-relay service, binary, config, user, and Docker container
-  --keep-config              With --uninstall, preserve /etc/kuku-relay, /var/lib/kuku-relay, user, and Docker volume
+  --keep-config              With --uninstall, preserve service configuration, state and user (Docker volume always retained)
   --help, -h                 Show help
 EOF
       exit 0
@@ -321,18 +319,9 @@ run_inline_uninstall() {
           _rec_act "Removed Docker container ${container_name}"
         fi
       fi
-      if docker volume inspect "$state_volume" >/dev/null 2>&1; then
-        if [[ "$keep_config" -eq 1 ]]; then
-          echo "Preserved Docker volume (--keep-config): ${state_volume}"
-        elif [[ "$dry_run" -eq 1 ]]; then
-          _rec_act "Would remove Docker volume ${state_volume}"
-        else
-          docker volume rm "$state_volume" >/dev/null
-          _rec_act "Removed Docker volume ${state_volume}"
-        fi
-      fi
+      echo "Docker state volume is retained: ${state_volume}"
       if [[ "$purge_images" -eq 1 ]]; then
-        for img in "ghcr.io/kukuvm/kuku-relay:latest" "kuku-relay:latest"; do
+        for img in "ghcr.io/youfak/kuku-relay:latest" "kuku-relay:local"; do
           if docker image inspect "$img" >/dev/null 2>&1; then
             if [[ "$dry_run" -eq 1 ]]; then
               _rec_act "Would remove Docker image ${img}"
@@ -534,110 +523,22 @@ build_import_code() {
   printf 'kuku-relay://v1/%s' "$b64"
 }
 
-version_gt() {
-  local a="${1#v}" b="${2#v}"
-  [[ -n "$a" && -n "$b" && "$a" != "$b" ]] || return 1
-  local IFS=.
-  local -a va=($a) vb=($b)
-  local i len="${#va[@]}"
-  (( ${#vb[@]} > len )) && len="${#vb[@]}"
-  for ((i = 0; i < len; i++)); do
-    local na="${va[i]:-0}" nb="${vb[i]:-0}"
-    na="${na%%[^0-9]*}"
-    nb="${nb%%[^0-9]*}"
-    na="${na:-0}"
-    nb="${nb:-0}"
-    if (( 10#$na > 10#$nb )); then return 0; fi
-    if (( 10#$na < 10#$nb )); then return 1; fi
-  done
-  return 1
-}
-
-download_verified_binary() {
-  local plat="$1" dest_bin="$2"
-  local gh_url="https://github.com/${REPO_SLUG}/releases/latest/download/kuku-relay-${plat}"
-  local mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
-  local sha_re='^[0-9a-f]{64}$'
-  local tmp_bin tmp_sha src_url next_url exp_sha act_sha gh_json="" gh_ver="" mir_json="" mir_ver="" source_pref=""
-  local -a src_candidates=("$gh_url" "$mirror_url")
-  local idx
-
-  source_pref="$(printf '%s' "${KUKU_RELAY_SOURCE:-auto}" | tr '[:upper:]' '[:lower:]')"
-  if [[ "$source_pref" == "mirror" ]]; then
-    src_candidates=("$mirror_url" "$gh_url")
-  elif [[ "$source_pref" != "github" ]]; then
-    gh_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
-    gh_ver="$(printf '%s' "$gh_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-    if [[ -z "$gh_ver" ]]; then
-      echo "GitHub Releases API unreachable; preferring official mirror (${MIRROR_BASE}) first." >&2
-      src_candidates=("$mirror_url" "$gh_url")
-    else
-      mir_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "${MIRROR_BASE}/version.json" 2>/dev/null || true)"
-      mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      if [[ -z "$mir_ver" ]]; then
-        mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      fi
-      if [[ -n "$mir_ver" ]] && version_gt "$mir_ver" "$gh_ver"; then
-        echo "Official mirror (${mir_ver}) is newer than GitHub Releases (${gh_ver}); preferring mirror first." >&2
-        src_candidates=("$mirror_url" "$gh_url")
-      fi
-    fi
-  fi
-
-  tmp_bin="$(mktemp "${INSTALL_DIR}/.kuku-relay.XXXXXX")"
-  tmp_sha="$(mktemp)"
-
-  for ((idx = 0; idx < ${#src_candidates[@]}; idx++)); do
-    src_url="${src_candidates[$idx]}"
-    next_url=""
-    if (( idx + 1 < ${#src_candidates[@]} )); then
-      next_url="${src_candidates[$((idx + 1))]}"
-      [[ "$next_url" == "$src_url" ]] && next_url=""
-    fi
-
-    echo "Downloading release binary: ${src_url} ..."
-    if curl -fsSL --connect-timeout 8 --max-time 180 --speed-time 20 --speed-limit 1024 "$src_url" -o "$tmp_bin" 2>/dev/null \
-      && curl -fsSL --connect-timeout 8 --max-time 30 "${src_url}.sha256" -o "$tmp_sha" 2>/dev/null; then
-      exp_sha="$(awk '{print $1}' "$tmp_sha" | tr '[:upper:]' '[:lower:]' | head -n 1)"
-      act_sha="$(sha256_file "$tmp_bin" | tr '[:upper:]' '[:lower:]')"
-      if [[ ! "$exp_sha" =~ $sha_re ]]; then
-        echo "WARN: Invalid .sha256 format from ${src_url}.sha256; rejecting." >&2
-        if [[ -n "$next_url" ]]; then
-          echo "Falling back to ${next_url} ..." >&2
-          continue
-        fi
-        rm -f "$tmp_bin" "$tmp_sha"
-        echo "ERROR: Mandatory SHA-256 verification failed (invalid checksum manifest). Aborting." >&2
-        exit 1
-      fi
-      if [[ "$exp_sha" != "$act_sha" ]]; then
-        rm -f "$tmp_bin" "$tmp_sha"
-        echo "ERROR: SHA-256 checksum mismatch for ${src_url} (expected ${exp_sha}, got ${act_sha})! Failing closed." >&2
-        exit 1
-      fi
-      rm -f "$tmp_sha"
-      echo "SHA-256 verified (${act_sha})."
-      chmod 0755 "$tmp_bin"
-      if ! "$tmp_bin" --version >/dev/null 2>&1; then
-        if [[ -n "$next_url" ]]; then
-          echo "WARN: Downloaded binary from ${src_url} cannot execute on this OS/libc; trying fallback source..." >&2
-        else
-          echo "WARN: Downloaded binary from ${src_url} cannot execute on this OS/libc." >&2
-        fi
-        continue
-      fi
-      mv -f "$tmp_bin" "$dest_bin"
-      return 0
-    fi
-    if [[ -n "$next_url" ]]; then
-      echo "Source ${src_url} unreachable or not yet published; falling back to ${next_url} ..." >&2
-    fi
-  done
-
-  rm -f "$tmp_bin" "$tmp_sha"
-  echo "ERROR: Failed to download and verify kuku-relay-${plat} and its .sha256 checksum from both GitHub Releases and ${MIRROR_BASE}." >&2
-  exit 1
-}
+download_verified_binary() (
+  local plat="$1" dest_bin="$2" tmp_bin expected actual
+  local url="https://github.com/${REPO_SLUG}/releases/latest/download/kuku-relay-${plat}"
+  tmp_bin="$(mktemp "${dest_bin}.tmp.XXXXXX")"
+  trap 'rm -f "$tmp_bin"' EXIT
+  echo "Downloading release binary: ${url} ..."
+  expected="$(curl -fsSL --connect-timeout 8 --max-time 30 "${url}.sha256" | awk 'NR==1 {print tolower($1)}')"
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: Invalid SHA-256 manifest." >&2; exit 1; }
+  curl -fsSL --connect-timeout 8 --max-time 180 --speed-time 20 --speed-limit 1024 "$url" -o "$tmp_bin"
+  actual="$(sha256_file "$tmp_bin" | tr '[:upper:]' '[:lower:]')"
+  [[ "$actual" == "$expected" ]] || { echo "ERROR: SHA-256 mismatch." >&2; exit 1; }
+  chmod 0755 "$tmp_bin"
+  "$tmp_bin" --version >/dev/null
+  mv -f "$tmp_bin" "$dest_bin"
+  echo "SHA-256 verified ($actual)."
+)
 
 # Safely parse existing env file without `source` (prevents arbitrary command execution)
 SAVED_MODE=""
@@ -955,6 +856,11 @@ if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
     esac
   done
 
+  # 独立管理员配置不参与安装脚本重写，避免重装或升级时清空管理凭据。
+  ADMIN_ENV_LINE=""
+  if [[ "$TARGET_MODE" == self-hosted ]]; then
+    ADMIN_ENV_LINE="EnvironmentFile=-/etc/kuku-relay/admin.env"
+  fi
   cat > /etc/systemd/system/kuku-relay.service <<EOF
 [Unit]
 Description=KuKu Relay High-Performance Dual-Channel Server
@@ -967,6 +873,7 @@ User=kuku-relay
 Group=kuku-relay
 WorkingDirectory=/var/lib/kuku-relay
 EnvironmentFile=/etc/kuku-relay/kuku-relay.env
+${ADMIN_ENV_LINE}
 ExecStart=/opt/kuku-relay/bin/kuku-relay
 Restart=always
 RestartSec=3
@@ -1017,7 +924,7 @@ EOF
     echo "  Access Key      : ${ACCESS_KEY}"
     echo "  Import Code     : ${IMPORT_CODE}"
     echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
-    echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash"
+    echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/uninstall.sh | sudo bash"
     echo "========================================================================"
     echo
   fi
@@ -1097,7 +1004,7 @@ if [[ "$DAEMON_MODE" -eq 1 ]]; then
   echo "  PID             : ${NEW_PID}"
   echo "  Log File        : ${LOG_FILE}"
   echo "  Stop Command    : kill ${NEW_PID}"
-  echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash"
+  echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/uninstall.sh | sudo bash"
   echo
 else
   exec "$BIN_PATH" "${CMD_ARGS[@]}"

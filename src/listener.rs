@@ -31,6 +31,13 @@ pub struct ListenerOptions {
 struct TrackedTcp {
     tcp: TcpStream,
     _permit: Option<OwnedSemaphorePermit>,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for TrackedTcp {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl AsyncRead for TrackedTcp {
@@ -134,7 +141,9 @@ where
             None
         };
         tune_accepted_tcp_stream(&mut tcp);
+        state.tcp_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stream = TrackedTcp {
+            count: Arc::clone(&state.tcp_connections),
             tcp,
             _permit: permit,
         };
@@ -159,9 +168,20 @@ async fn serve_connection(
     tls_only: bool,
     app: Router,
 ) {
+    let mut first = [0u8; 1];
+    if !matches!(
+        timeout(Duration::from_secs(5), stream.tcp.peek(&mut first)).await,
+        Ok(Ok(1))
+    ) {
+        return;
+    }
+    let secure = first[0] == 0x16;
     let svc =
         hyper::service::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
             req.extensions_mut().insert(ConnectInfo(addr));
+            if secure {
+                req.extensions_mut().insert(crate::admin::NativeTls);
+            }
             let mut router = app.clone();
             async move { router.call(req.map(Body::new)).await }
         });
@@ -177,14 +197,7 @@ async fn serve_connection(
         .timer(TokioTimer::new())
         .keep_alive_interval(Duration::from_secs(20))
         .keep_alive_timeout(Duration::from_secs(10));
-    let mut first = [0u8; 1];
-    if !matches!(
-        timeout(Duration::from_secs(5), stream.tcp.peek(&mut first)).await,
-        Ok(Ok(1))
-    ) {
-        return;
-    }
-    if first[0] == 0x16 {
+    if secure {
         let Some(acceptor) = tls else { return };
         if let Ok(Ok(secure)) = timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
             let _ = builder

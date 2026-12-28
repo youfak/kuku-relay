@@ -1,0 +1,180 @@
+name: Docker · GHCR
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一时间只允许一批构建提升可变标签。手动重跑旧提交也必须通过下面的 HEAD 检查。
+concurrency:
+  group: docker-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/youfak/kuku-relay
+
+jobs:
+  test:
+    if: github.repository == 'youfak/kuku-relay' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: metadata
+        run: |
+          set -euo pipefail
+          version=$(tr -d '\r' < VERSION)
+          [[ "$version" =~ ^[0-9]{1,8}([.][0-9]{1,8}){3}$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test Docker upgrade and rollback offline
+        run: timeout 55s bash scripts/test-docker-ops.sh
+      - name: Test the native relay before publishing
+        run: |
+          cargo test --locked --no-run
+          timeout 60s cargo test --locked
+
+  build:
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.test.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # 先按摘要上传，不发布任何可用于升级的标签。测试对象就是合并清单使用的摘要。
+      - name: Build native Linux image
+        uses: docker/build-push-action@v6
+        id: image
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            KUKU_RELAY_BUILD_VERSION=${{ env.VERSION }}
+            KUKU_RELAY_REVISION=${{ github.sha }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=relay-${{ matrix.arch }}
+          cache-to: type=gha,scope=relay-${{ matrix.arch }},mode=max
+      - name: Verify architecture, revision, version, user, data volume and health
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="$IMAGE@$DIGEST"
+          docker pull --platform "linux/$ARCH" "$ref"
+          [[ "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$ref")" == "linux/$ARCH" ]]
+          [[ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref")" == "$GITHUB_SHA" ]]
+          [[ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$ref")" == "$VERSION" ]]
+          [[ "$(docker run --rm --network none "$ref" --version)" == "kuku-relay $VERSION" ]]
+          KUKU_RELAY_KEY=$(openssl rand -hex 32)
+          KUKU_ADMIN_KEY=$(openssl rand -hex 32)
+          export KUKU_RELAY_KEY KUKU_ADMIN_KEY
+          cid=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges:true \
+            -e KUKU_RELAY_KEY -e KUKU_ADMIN_KEY -v /data "$ref")
+          trap 'docker rm -fv "$cid" >/dev/null' EXIT
+          docker exec "$cid" sh -ec 'test "$(id -u)" -ne 0; test -w /data'
+          for i in {1..30}; do
+            status=$(docker inspect -f '{{.State.Health.Status}}' "$cid")
+            [[ "$status" == healthy ]] && break
+            sleep 1
+          done
+          [[ "$status" == healthy ]]
+          docker exec "$cid" curl -fsS --max-time 3 http://127.0.0.1:17690/healthz |
+            jq -e --arg v "$VERSION" '.ok and .auth_required and .version == $v' >/dev/null
+          docker exec "$cid" sh -ec '
+            test -s /data/admin.json
+            curl -fsS --max-time 3 http://127.0.0.1:17690/admin >/dev/null
+            test "$(curl -sS --max-time 3 -o /dev/null -w "%{http_code}" http://127.0.0.1:17690/admin/api/status)" = 401
+          '
+          mkdir -p digests
+          echo "$DIGEST" > "digests/$ARCH"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-image-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: verified-image-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify multi-arch index before promoting latest
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          amd64=$(cat digests/amd64)
+          arm64=$(cat digests/arm64)
+          [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ && "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$amd64" != "$arm64" ]]
+          docker buildx imagetools create --metadata-file index.json \
+            --tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          digest=$(jq -er '."containerimage.descriptor".digest' index.json)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$IMAGE@$digest" --raw |
+            jq -e --arg x "$amd64" --arg a "$arm64" '
+              (.manifests | length) == 2 and
+              any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $x) and
+              any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $a)
+            ' >/dev/null
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo "Newer main detected. Skipping version and latest." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          docker buildx imagetools create --tag "$IMAGE:v$VERSION" --tag "$IMAGE:latest" "$IMAGE@$digest"
+          for tag in "sha-$GITHUB_SHA" "v$VERSION" latest; do
+            actual=$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -er '.digest')
+            [[ "$actual" == "$digest" ]]
+            echo "- \`$IMAGE:$tag\` → \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "For anonymous pulls, set package visibility to Public in GHCR settings." >> "$GITHUB_STEP_SUMMARY"

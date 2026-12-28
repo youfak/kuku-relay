@@ -35,15 +35,15 @@ while [[ $# -gt 0 ]]; do
 Usage: uninstall.sh [OPTIONS]
 
 Stops and removes kuku-relay (systemd service, background daemon, installed binaries,
-configuration/state directories, system user, and Docker container/volume).
+configuration/state directories, system user, and Docker container; Docker volume is always retained).
 
 Options:
   --keep-config, --keep-data  Preserve /etc/kuku-relay, /var/lib/kuku-relay, kuku-relay user/group,
-                              and Docker volume kuku-relay-state for future reinstall
+                              (Docker state volume is always retained)
   --keep-user                 Preserve the kuku-relay system user and group
-  --no-docker                 Skip Docker container, volume, and image cleanup
-  --docker-only               Only clean up Docker container, volume, and images (skip host files)
-  --purge, --purge-image      Also remove local Docker images (ghcr.io/kukuvm/kuku-relay:latest, kuku-relay:latest)
+  --no-docker                 Skip Docker container and image cleanup
+  --docker-only               Only clean up Docker container and images (skip host files)
+  --purge, --purge-image      Also remove local Docker images (ghcr.io/youfak/kuku-relay:latest, kuku-relay:local)
   --container <NAME>          Docker container name (default: kuku-relay)
   --volume <NAME>             Docker state volume name (default: kuku-relay-state)
   --dry-run                   Print planned actions without modifying anything
@@ -311,19 +311,10 @@ if [[ "$NO_DOCKER" -eq 0 ]]; then
       fi
     fi
 
-    if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
-      if [[ "$KEEP_CONFIG" -eq 1 ]]; then
-        echo "Preserved Docker volume (--keep-config): ${STATE_VOLUME}"
-      elif [[ "$DRY_RUN" -eq 1 ]]; then
-        record_action "Would remove Docker volume ${STATE_VOLUME}"
-      else
-        docker volume rm "$STATE_VOLUME" >/dev/null
-        record_action "Removed Docker volume ${STATE_VOLUME}"
-      fi
-    fi
+    echo "Docker state volume is retained: ${STATE_VOLUME}"
 
     if [[ "$PURGE_IMAGES" -eq 1 ]]; then
-      for img in "ghcr.io/kukuvm/kuku-relay:latest" "kuku-relay:latest"; do
+      for img in "ghcr.io/youfak/kuku-relay:latest" "kuku-relay:local"; do
         if docker image inspect "$img" >/dev/null 2>&1; then
           if [[ "$DRY_RUN" -eq 1 ]]; then
             record_action "Would remove Docker image ${img}"

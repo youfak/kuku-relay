@@ -1,7 +1,8 @@
 # KuKu Relay 自部署节点 (`kuku-relay`)
 
-[![CI & Release](https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml/badge.svg)](https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-relay)](https://github.com/kukuvm/kuku-relay/releases/latest)
+[![CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml/badge.svg)](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/youfak/kuku-relay)](https://github.com/youfak/kuku-relay/releases/latest)
+[![Docker · GHCR](https://github.com/youfak/kuku-relay/actions/workflows/docker.yml/badge.svg)](https://github.com/youfak/kuku-relay/actions/workflows/docker.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
@@ -18,13 +19,13 @@
 
 **没有 VPS？** 可按 [Cloudflare 免费额度部署指南](./cloudflare/README.md) 部署私有 WSS / KRP-HTTP 中继。支持连接休眠、定向发现、UDP 直连信令和外部 STUN 地址发布。免费节点不监听 UDP，原生 UDP 中继、同端口 STUN 和社区贡献模式见下文 Rust 完整版。
 
-配套 [youfak/kuku-remote 客户端](https://github.com/youfak/kuku-remote) 的适配版在自动模式下支持同节点 HTTPS 长轮询回退，并按本地策略选择公共 STUN。请使用包含适配代码的版本；下方官方发布包和容器对应上游 Rust 服务。
+配套 [youfak/kuku-remote 客户端](https://github.com/youfak/kuku-remote) 的适配版在自动模式下支持同节点 HTTPS 长轮询回退，并按本地策略选择公共 STUN。请使用包含适配代码的版本。
 
-**[下载最新社区版](https://github.com/youfak/kuku-relay/releases/latest)**：推送到 `main`，或在 [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) 手动运行 `main` 的 `build`。五个原生目标（Linux x64/ARM64、macOS Intel/Apple Silicon、Windows x64）及 Cloudflare Worker 全部构建并校验通过后，自动发布 `community-v<四段版本>-r<构建序号>` 和 `SHA256SUMS`。Actions 产物另保留 14 天。社区发布不推送 Docker、不部署 Worker。
+**[下载最新社区版](https://github.com/youfak/kuku-relay/releases/latest)**：推送到 `main`，或在 [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) 手动运行 `main` 的 `build`。五个原生目标（Linux x64/ARM64、macOS Intel/Apple Silicon、Windows x64）及 Cloudflare Worker 全部构建并校验通过后，自动发布 `community-v<四段版本>-r<构建序号>` 和 `SHA256SUMS`。Actions 产物另保留 14 天。Docker 独立发布，Worker 包不会自动部署。
 
 [Sync upstream](https://github.com/youfak/kuku-relay/actions/workflows/sync-upstream.yml) 每 6 小时检查一次 `kukuvm/kuku-relay:main`，也可手动运行。无新提交时不重复构建；合并冲突、版本倒退或上游修改 Actions 配置时停止。成功合并后触发社区构建与发布。已连接 Git 的 Cloudflare 项目按其部署设置独立触发。
 
-下文 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) 和容器镜像为上游正式发布。
+以下脚本和镜像默认使用 `youfak/kuku-relay` 社区版，与[上游发行版](https://github.com/kukuvm/kuku-relay/releases/latest)相互独立。
 
 <p align="center">
   <img src="./assets/demo-relay-quickstart.gif" alt="KuKu Relay 启动与健康检查实机动态演示" width="820" />
@@ -58,30 +59,30 @@
 
 ---
 
-## 快速安装与双模式无损切换（GitHub Releases + 官方镜像双源校验）
+## 快速安装与双模式切换（GitHub Releases）
 
-一键安装脚本优先从 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) 拉取预编译二进制（若 GitHub 网络受阻则自动回退至 `https://downloads.kukuvm.com/kuku-relay`），并强制校验 64 位十六进制 `.sha256` 签名通过后安装启动：
+安装脚本默认从[社区版 GitHub Releases](https://github.com/youfak/kuku-relay/releases/latest) 下载预编译二进制并核对 `.sha256` 校验和。安装与升级脚本可通过 `KUKU_RELAY_REPO` 指定仓库，不再自动回退到上游下载站：
 
 ```bash
 # 模式 A（默认）：纯私有自建模式（监听 17690 端口，自动生成高强度密钥并注册非特权 systemd 服务）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --systemd
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --systemd
 
 # NAT 服务器场景（例如内网监听 21080，公网映射端口 52180）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 21080 --public-port 52180 --systemd
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 21080 --public-port 52180 --systemd
 
 # 模式 B：一键接入（或原地切换至）社区贡献节点池模式（默认开启双重签名平滑自动更新；如需本地硬锁定关闭可追加 --no-auto-update）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --enroll-token <ENROLL_TOKEN> --systemd
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --enroll-token "$KUKU_ENROLL_TOKEN" --systemd
 
 # 从社区贡献模式原地切回纯私有自建模式（自动归档隔离贡献状态文件，零跨模式状态残留）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --self-hosted --systemd
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --self-hosted --systemd
 ```
 
 也可以直接手工下载并校验 GitHub Releases 二进制运行：
 
 ```bash
 # Linux x86_64（同时提供 linux-aarch64、darwin-arm64、darwin-x86_64、windows-x86_64.exe）
-curl -fLO https://github.com/kukuvm/kuku-relay/releases/latest/download/kuku-relay-linux-x86_64
-curl -fLO https://github.com/kukuvm/kuku-relay/releases/latest/download/kuku-relay-linux-x86_64.sha256
+curl -fLO https://github.com/youfak/kuku-relay/releases/latest/download/kuku-relay-linux-x86_64
+curl -fLO https://github.com/youfak/kuku-relay/releases/latest/download/kuku-relay-linux-x86_64.sha256
 sha256sum -c kuku-relay-linux-x86_64.sha256
 
 install -m 0755 kuku-relay-linux-x86_64 /usr/local/bin/kuku-relay
@@ -92,35 +93,34 @@ kuku-relay --port 17690
 
 ---
 
-## 快速启动（Docker / GHCR 公开构建镜像）
+## Docker / GHCR（VPS）
+
+**镜像：** `ghcr.io/youfak/kuku-relay:latest`，支持 `linux/amd64` 和 `linux/arm64`。独立的 [Docker · GHCR 工作流](https://github.com/youfak/kuku-relay/actions/workflows/docker.yml) 在 `youfak/kuku-relay` 推送 `main`、上游同步合入新提交后触发，也可手动选择 **Run workflow → main**。通过 Rust 测试后，两种架构分别在原生 Runner 构建，检查版本、非 root 用户、数据卷写入和健康状态。多架构清单验证通过且提交仍为主分支最新版本，才更新发布标签。此流程不依赖 macOS，也不会自动重启 VPS 上的容器。
+
+- 标签：`latest`、`v<四段版本号>`、`sha-<完整 40 位提交 SHA>`。同版本再次构建时标签可能变化。要锁定镜像，请从工作流摘要复制多架构清单摘要，在 `.env` 中设置 `KUKU_RELAY_IMAGE=ghcr.io/youfak/kuku-relay@sha256:<64 位十六进制摘要>`。
+- 首次发布：工作流使用 `GITHUB_TOKEN` 的 `packages: write` 权限；如已有同名包，请在 **Manage Actions access** 给仓库写权限。公开仓库的镜像不一定公开，请检查 [GHCR 包](https://github.com/users/youfak/packages/container/kuku-relay)。匿名拉取需将 **Package settings → Change visibility** 设为 **Public**。若保留私有，请在 VPS 按 [GHCR 登录说明](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) 使用带 `read:packages` 权限的经典 PAT 和 `docker login ghcr.io --username USER --password-stdin` 登录。鉴权失败不会回退到上游镜像。
+
+### Compose 新装或从官方镜像迁移
+
+1. **已有 VPS**：从 `ghcr.io/kukuvm/kuku-relay:latest` 迁移前，记录运行中镜像摘要，备份 Compose 文件、私有 `.env` 和命名卷。沿用项目目录与项目名、容器名、`/data` 数据卷（默认 `kuku-relay-state`）、TCP/UDP 映射、中继密钥、证书挂载和反代配置。重建容器会短暂断连，建议先试一台。
+2. 按本仓库目录结构使用 [docker-compose.yml](docker-compose.yml) 和 [docker-manage.sh](scripts/docker-manage.sh)。自定义单服务文件可通过环境变量 `KUKU_RELAY_COMPOSE_FILE` 指定绝对路径，并为下方原生 `docker compose` 命令添加同一 `-f` 参数。`image:` 需写为 `"${KUKU_RELAY_IMAGE:-ghcr.io/youfak/kuku-relay:latest}"`。需要管理面板时，也要合入对应的环境变量映射；只换镜像地址不会传入新变量。
+3. 在不纳入 Git 的 `.env` 文件中设置 `KUKU_RELAY_KEY`，文件权限建议 `0600`。保留已有强密钥，新装可用 `openssl rand -hex 32` 生成。若仍用示例占位符，需换成真实密钥并同步更新客户端。可选的[原生管理面板](docs/native-admin.md)仅在 `self-hosted` 模式显式设置独立 `KUKU_ADMIN_KEY`（32–256 个可见 ASCII 字符，不以 `krd_` 或 `krb_` 开头）后启用，可选 `KUKU_ADMIN_TOTP_SECRET`。通过 **HTTPS** 访问 `https://relay.example.com/admin`，确保非 root 容器用户能在卷内写入 `/data/admin.json`。若使用反代终结 TLS，明文回源端口仅对可信代理开放。
+
+在项目目录运行以下命令，需要 Bash、Python 3、`flock`、Buildx 和支持 `up --wait` 的 Docker Compose v2：
 
 ```bash
-# 模式 A：纯私有自建模式（多架构镜像 linux/amd64, linux/arm64）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --pull
-
-# NAT 端口映射场景
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 21080 --public-port 52180 --pull
-
-# 模式 B：一键接入（或切换至）社区贡献节点池模式（凭证持久化于命名卷 kuku-relay-state）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --enroll-token <ENROLL_TOKEN> --pull
-
-# 从社区贡献模式切回纯私有自建模式（自动清理卷内贡献凭证并切换为独立密钥鉴权）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --self-hosted --pull
+docker compose config --quiet
+bash scripts/docker-manage.sh check
+bash scripts/docker-manage.sh update
+docker compose ps kuku-relay
+docker compose exec -T kuku-relay /opt/kuku-relay/bin/kuku-relay --version
 ```
 
-### 使用 Docker Compose（`docker-compose.yml`）
+`check` 只对比本地和仓库信息，不拉取镜像。`update` 按摘要拉取，校验版本信息和二进制，保留上一份本地镜像，健康检查失败时尝试恢复。请用客户端实测连接后再更新其他节点。
 
-```bash
-# 下载或使用仓库根目录的 docker-compose.yml
-curl -fsSL -O https://raw.githubusercontent.com/kukuvm/kuku-relay/main/docker-compose.yml
+**只调整配置时：** 若镜像摘要没变，`update` 会跳过重建。先在 `.env` 固定当前镜像摘要，再运行 `docker compose up -d --no-deps --wait kuku-relay` 应用密钥或反代变更。
 
-# 私有自建模式：先在受保护的 .env 文件配置 KUKU_RELAY_KEY
-docker compose up -d
-
-# 升级镜像并重建容器 / 彻底卸载容器与数据卷
-docker compose pull && docker compose up -d
-docker compose down -v
-```
+**不使用 Compose**：通过环境变量提供 `KUKU_RELAY_KEY`，运行 `bash scripts/docker-start.sh --pull`。从本地源码构建需显式指定 `--build`。替换已有独立容器时必须加 `--upgrade` 并重新传入原有全部设置，不要与 Compose 混用。
 
 > **原生 TLS 与证书自动热重载**：如需直接由 `kuku-relay` 启用 `wss://`（无需额外反代），只需将域名证书放入宿主机目录（支持 `fullchain.pem + privkey.pem`、`cert.pem + key.pem`、`tls.crt + tls.key` 等），并在 `docker-compose.yml` 取消 `- ./certs:/certs:ro` 与 `RELAY_TLS_CERT_DIR: "/certs"` 注释（或执行 `docker-start.sh --tls-cert-dir /etc/letsencrypt/live/<域名>`）。`kuku-relay` 会每 30 秒自动检测证书变更并零中断热更新，无需重启容器！
 >
@@ -129,7 +129,7 @@ docker compose down -v
 > ```yaml
 > services:
 >   kuku-relay:
->     image: ghcr.io/kukuvm/kuku-relay:latest
+>     image: "${KUKU_RELAY_IMAGE:-ghcr.io/youfak/kuku-relay:latest}"
 >     restart: unless-stopped
 >     ports:
 >       - "17690:17690/udp" # 内置 STUN 与 P2P 打洞需要放行 UDP
@@ -152,29 +152,30 @@ docker compose down -v
 >     networks:
 >       - traefik
 > ```
->
-> 若在拉取 `ghcr.io/kukuvm/kuku-relay:latest` 时遇到 `unauthorized`（或本地存在过期 GHCR 凭证），请先尝试 `docker logout ghcr.io`，或直接使用上方 `scripts/docker-start.sh`（会自动降级为基于 SHA-256 校验静态二进制构建本地镜像，无需登录即可启动）。
 
 ---
 
 ## 版本升级指南（私有自建手动升级 & 社区贡献双签自动更新）
 
-- **纯私有自建模式（`auto_update_enabled = false`）**：默认完全离线自治，绝不在后台联网检查或自动更新，版本升级完全由管理员按需执行 `upgrade.sh`。
+- **纯私有自建模式（`auto_update_enabled = false`）**：默认完全离线自治，绝不在后台联网检查或自动更新，版本升级完全由管理员手动执行：原生二进制使用 `upgrade.sh`，Docker 使用下方镜像升级流程。
 - **社区贡献节点模式（默认 `auto_update_enabled = true`）**：内置云端控制面 + 离线冷密钥双重 Ed25519 签名校验、公开源域名白名单与逐跳 DNS 防 SSRF 锁定、会话无感排空与 2 次异常自动回滚 `.prev`；传入 `--no-auto-update` 或 `RELAY_AUTO_UPDATE=false` 即可在本地硬锁定关闭自动更新。
 
 ```bash
 # 仅检查当前已装版本与 GitHub Releases 最新版本（不修改任何文件）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/upgrade.sh | bash -s -- --check
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/upgrade.sh | bash -s -- --check
 
 # 从 GitHub Releases 下载校验 SHA-256 后升级二进制，并平滑重启 systemd 服务
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/upgrade.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/upgrade.sh | sudo bash
 ```
 
-Docker 部署手动升级：
+**Compose 升级与回滚：** 在原项目目录执行 `bash scripts/docker-manage.sh update` 升级。仅在需要撤回时执行以下命令：
 
 ```bash
-RELAY_PORT=17690 KUKU_RELAY_KEY=你的密钥 bash scripts/docker-start.sh --upgrade
+# 如需回滚：无需访问 GHCR，恢复上一次保留的本地镜像
+bash scripts/docker-manage.sh rollback
 ```
+
+脚本用本地标签 `kuku-relay-rollback:<容器名>` 保留上一个镜像。回滚只切换镜像，复用当前配置与数据，不改写 `.env`。需要长期固定时，把目标摘要写入 `.env` 的 `KUKU_RELAY_IMAGE`，再执行 `update`；否则后续手工 `docker compose up` 可能再次使用 `latest`。回到官方版时需核对原配置与客户端凭据，官方镜像不具备本分支的管理能力。
 
 ---
 
@@ -183,28 +184,27 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=你的密钥 bash scripts/docker-start.sh --upgr
 ### 1. 一键彻底卸载（systemd / 后台进程 / 二进制 / 配置 / Docker）
 
 ```bash
-# 彻底卸载：停止并移除 systemd 服务、后台守护进程、二进制、/etc/kuku-relay、/var/lib/kuku-relay、kuku-relay 用户及同名 Docker 容器/卷
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash
+# 彻底卸载：停止并移除 systemd 服务、后台守护进程、二进制、/etc/kuku-relay、/var/lib/kuku-relay、kuku-relay 用户及同名 Docker 容器（保留命名卷）
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/uninstall.sh | sudo bash
 
 # 仅卸载程序与服务，保留配置文件与访问密钥（便于后续重装直接复用）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --keep-config
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --keep-config
 
 # 预览将要清理的项目而不做实际修改（--dry-run）；或追加 --purge 同步删除本地 Docker 镜像
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --dry-run
 
 # 也可通过 install.sh --uninstall 触发同等清理
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/install.sh | sudo bash -s -- --uninstall
 ```
 
 ### 2. Docker / Docker Compose 卸载
 
 ```bash
-# 一键卸载 Docker 容器与命名数据卷 kuku-relay-state（追加 --keep-data 保留数据卷，追加 --purge-image 清理镜像）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --uninstall
+# Compose：仅停用并移除本服务的容器，保留命名卷
+docker compose rm --stop kuku-relay
 
-# 或使用 Docker Compose / 原生 Docker 命令卸载
-docker compose down -v
-# 或：docker rm -f kuku-relay && docker volume rm kuku-relay-state
+# 仅限由 docker-start.sh 启动的独立容器：保留数据卷
+bash scripts/docker-start.sh --uninstall
 ```
 
 ### 3. 手动分步卸载（systemd 部署）
@@ -255,7 +255,7 @@ sudo userdel kuku-relay 2>/dev/null || true
 ## 从源码编译与测试
 
 ```bash
-git clone https://github.com/kukuvm/kuku-relay.git
+git clone https://github.com/youfak/kuku-relay.git
 cd kuku-relay
 cargo build --release --locked
 cargo test --locked

@@ -910,6 +910,10 @@ async fn main() {
             });
         }
     }
+    if let Err(reason) = state.configure_admin_from_env() {
+        eprintln!("FATAL: {reason}");
+        std::process::exit(1);
+    }
     if options.tls_only && !state.is_tls_enabled() {
         eprintln!("FATAL: --tls-only requires a TLS certificate and private key");
         std::process::exit(1);

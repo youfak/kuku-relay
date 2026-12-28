@@ -757,7 +757,7 @@ async fn get_or_attach_http_tunnel(
         {
             return Err(Box::new(resp));
         }
-        (state.expected_key.clone(), 0, 0)
+        (provided.to_owned(), 0, 0)
     };
 
     if !is_substream
@@ -770,7 +770,7 @@ async fn get_or_attach_http_tunnel(
         ));
     }
 
-    let hub = {
+    let (hub, verified_peer_tok) = {
         let mut tunnels = state.http_tunnel_shards[h_sidx].write().map_err(|_| {
             boxed_json_err(StatusCode::INTERNAL_SERVER_ERROR, "tunnel lock poisoned")
         })?;
@@ -788,6 +788,8 @@ async fn get_or_attach_http_tunnel(
             return Ok(Arc::clone(existing));
         }
 
+        let auth = crate::admin::PeerAuth::reserve(state, verified_peer_tok)
+            .map_err(|status| boxed_json_err(status, "device admission refused"))?;
         if is_substream {
             if !state.try_register_substream(base_sid, clean_sid) {
                 return Err(boxed_json_err(
@@ -808,7 +810,7 @@ async fn get_or_attach_http_tunnel(
 
         let hub = Arc::new(HttpRelayTunnelHub::new(provided));
         tunnels.insert(map_key.clone(), Arc::clone(&hub));
-        hub
+        (hub, auth)
     };
 
     let state_pump = Arc::clone(state);

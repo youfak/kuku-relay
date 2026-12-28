@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>KuKu Relay · VPS 管理</title>
+<style nonce="__NONCE__">
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#f2f6f6;color:#14323c;font:15px/1.6 system-ui,sans-serif;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+main{width:min(1100px,100% - 32px);margin:24px auto 64px}
+header,.row,li{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header{font-size:22px;font-weight:750;letter-spacing:-.03em}
+.brand{background:#087363;padding:3px 10px;border-radius:10px;color:white}
+.fill{flex:1;min-width:120px}
+.stack,section,form,.grid{display:grid;align-content:start;min-width:0;gap:14px}
+.grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr))}
+section{padding:clamp(16px,3vw,24px);background:white;border-radius:18px;border:1px solid #dae5e7;box-shadow:0 5px 22px #14323c07}
+#login{width:min(460px,100%);margin:9vh auto}
+input,button{font:inherit;border-radius:9px;min-height:44px;padding:9px 12px;color:inherit}
+input{width:100%;border:1px solid #97b0b3;min-width:0;font-size:16px}
+button{border:0;background:#e5eef0;font-weight:650;cursor:pointer}
+.primary{background:#087363;color:white}
+.danger{background:#ffece9;color:#972d22}
+button:disabled{opacity:.55;cursor:wait}
+button:enabled:hover{filter:brightness(.94)}
+:focus-visible{outline:3px solid #178caf;outline-offset:3px}
+h1,h2,h3,p,ul{margin:0}
+h1{font-size:22px}
+h2{font-size:18px}
+h3{font-size:16px}
+label{font-weight:600}
+p,small{color:#526973;font-size:14px;display:block}
+#notice{min-height:26px;text-align:center;margin:8px 0;color:#8c3b1b}
+#summary{background:#133e48;color:white;border:0}
+#summary small{color:#bce6de}
+strong{font-size:clamp(23px,3vw,29px);display:block;letter-spacing:-.03em}
+#result,#edit{padding:14px;border-radius:12px;background:#ecf8f4}
+ul{padding:0;max-height:408px;overflow:auto}
+li{border-top:1px solid #e3eded;padding:12px 2px}
+code,#token{font-family:ui-monospace,monospace}
+#build{text-align:center}
+@media(max-width:540px){#metrics{grid-template-columns:repeat(2,minmax(0,1fr))}header{font-size:18px}}
+</style>
+</head>
+<body>
+<main>
+  <header><span class="brand">K</span><span class="fill">KuKu Relay · VPS</span><button id="logout" hidden>退出管理</button></header>
+  <p id="notice" role="status" aria-live="polite"></p>
+  <section id="login">
+    <h1>登录节点管理</h1>
+    <p id="host"></p>
+    <form id="auth" autocomplete="off">
+      <label>管理员密钥<input id="secret" required type="password" autocomplete="off" spellcheck="false" maxlength="256"></label>
+      <label id="otpLabel" hidden>验证器动态码<input id="otp" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code"></label>
+      <button class="primary" id="enter">登录</button>
+    </form>
+    <small>使用管理员密钥而非中继访问密钥。短期会话只保存在本页内存，刷新或到期后需重新登录。</small>
+  </section>
+  <div id="dashboard" class="stack" hidden>
+    <div class="row"><h1 class="fill">运行概览</h1><small id="updated"></small><button id="refresh">刷新</button></div>
+    <section id="summary">
+      <div id="metrics" class="grid">
+        <div><small>CPU</small><strong id="cpu"></strong></div>
+        <div><small>内存</small><strong id="memory"></strong></div>
+        <div><small>连接数</small><strong id="connections"></strong></div>
+        <div><small>活跃会话</small><strong id="sessions"></strong></div>
+        <div><small>接收速率</small><strong id="rx"></strong><small id="rxTotal"></small></div>
+        <div><small>发送速率</small><strong id="tx"></strong><small id="txTotal"></small></div>
+        <div><small>运行时间</small><strong id="uptime"></strong></div>
+        <div><small>在线登记</small><strong id="count"></strong></div>
+      </div>
+      <small>手动刷新查看采样间隔内的平均中继速率和进程 CPU 占宿主总算力的比例。内存为进程常驻内存。首次采样或指标不可用时显示「—」。</small>
+    </section>
+    <section>
+      <div class="row"><h2 class="fill">设备授权</h2><p id="policy"></p><button id="mode"></button></div>
+      <p>每台设备单独签发一枚密钥。关闭共享密钥前先确认两端均已导入设备密钥。</p>
+      <form id="grant" autocomplete="off">
+        <div class="grid">
+          <label>设备名称<input id="label" maxlength="32" required placeholder="例如：书房台式机"></label>
+          <label>有效期（秒）<input id="ttl" type="number" required min="0" max="31536000" value="0"></label>
+          <label>并发连接上限<input id="limit" type="number" required min="0" max="128" value="0"></label>
+          <label>速率上限（kbps）<input id="rate" type="number" required min="0" max="1000000" value="0"></label>
+        </div>
+        <small>0 表示不另设设备限制。一个会话可能同时使用信令、控制和媒体连接。</small>
+        <label>绑定 Ed25519 公钥（可选）<input id="pub" pattern="[0-9a-fA-F]{64}" maxlength="64" spellcheck="false" placeholder="64 位十六进制设备公钥，不要填写私钥"></label>
+        <small>仅支持签名请求的原生客户端可使用绑定密钥，请先配置 WSS。旧客户端请留空。</small>
+        <button class="primary" id="issue">签发密钥</button>
+      </form>
+      <div class="stack" id="result" hidden>
+        <label>设备密钥仅显示一次，请立即保存<input id="token" readonly autocomplete="off" spellcheck="false"></label>
+        <div class="row"><button id="copy">复制密钥</button><button id="clear">已保存，清除</button></div>
+        <small id="copied" role="status"></small>
+      </div>
+      <form id="edit" autocomplete="off" hidden>
+        <h3 id="editTitle"></h3>
+        <label id="graceField">旧密钥过渡期（秒，0 表示立即失效）<input id="grace" type="number" min="0" max="86400" value="300" required></label>
+        <div class="grid" id="limitFields">
+          <label>并发连接上限<input id="newLimit" type="number" min="0" max="128" required></label>
+          <label>速率上限（kbps）<input id="newRate" type="number" min="0" max="1000000" required></label>
+        </div>
+        <div class="row"><button class="primary" id="save">保存</button><button type="button" id="cancel">取消</button></div>
+      </form>
+      <ul id="devices" aria-label="设备列表"></ul>
+    </section>
+    <div class="grid">
+      <section><h2>在线设备</h2><small>设备识别码与授权编号不同。</small><ul id="online"></ul></section>
+      <section><h2>最近操作</h2><small>仅保留最近 100 条记录。</small><ul id="audit"></ul></section>
+    </div>
+    <small id="build"></small>
+  </div>
+</main>
+<script nonce="__NONCE__">
+'use strict';
+const needOtp = __TOTP__;
+const $ = id => document.getElementById(id);
+const text = (id, value) => { $(id).textContent = value; };
+const date = ms => new Date(ms).toLocaleString('zh-CN', {hour12:false});
+const labels = new Map(Object.entries({
+  login:'登录', login_failed:'登录失败', logout:'退出', ready:'就绪检查', probe:'连接测试',
+  issue:'签发', block:'封禁', unblock:'解除封禁', revoke:'撤销', rotate:'轮换', limits:'修改限额',
+  device_only:'关闭共享密钥', shared_enabled:'启用共享密钥'
+}));
+let session, timer;
+text('host', location.host);
+$('otpLabel').hidden = !needOtp;
+$('otp').required = needOtp;
+function bytes(n) {
+  if (!Number.isFinite(n)) return '—';
+  const units=['B','KiB','MiB','GiB','TiB'];
+  let i=0;
+  while(n>=1024 && i<units.length-1){n/=1024;i++;}
+  return n.toLocaleString('zh-CN',{maximumFractionDigits:1})+' '+units[i];
+}
+function clearToken() {
+  $('token').value='';
+  $('result').hidden=true;
+  text('copied','');
+}
+function exit(message='') {
+  clearTimeout(timer);
+  session?.abort.abort();
+  session=null;
+  for (const id of ['auth','grant','edit']) $(id).reset();
+  for (const item of document.querySelectorAll('#dashboard [id]')) {
+    if (item.matches('ul,strong,small,h3,p,#mode')) item.textContent='';
+  }
+  clearToken();
+  $('edit').hidden=$('dashboard').hidden=$('logout').hidden=true;
+  $('login').hidden=$('enter').disabled=false;
+  text('notice',message);
+}
+async function api(s, action, data, password) {
+  const headers={Authorization:action==='login'?'Bearer '+password:'Session '+s.token};
+  const options={headers,method:'GET',cache:'no-store',credentials:'omit',mode:'same-origin',redirect:'error',
+    signal:AbortSignal.any([s.abort.signal,AbortSignal.timeout(12000)])};
+  if (data !== undefined) {
+    headers['Content-Type']='application/json';
+    options.method='POST';
+    options.body=JSON.stringify(data);
+  }
+  const response=await fetch('/admin/api/'+action,options);
+  if (!response.ok) throw Object.assign(new Error(),{status:response.status});
+  const result=await response.json();
+  s.abort.signal.throwIfAborted();
+  return result;
+}
+function controls(s) {
+  for (const button of $('dashboard').querySelectorAll('button')) {
+    if (!['clear','copy'].includes(button.id)) button.disabled=s.busy;
+  }
+  $('mode').disabled=s.busy || (!s.deviceOnly && !s.usable);
+  $('issue').disabled=s.busy || !applyReady(s);
+  $('enter').disabled=s.busy;
+}
+function applyReady(s) { return $('result').hidden && !s.edit; }
+async function run(task) {
+  const s=session;
+  if (!s || s.busy) return;
+  s.busy=true;
+  controls(s);
+  text('notice','');
+  try { await task(s); }
+  catch(e) {
+    if (s!==session) return;
+    const auth=e.status===401 || e.status===403;
+    const reason=auth?'登录失败或会话已失效，请核对密钥及动态码。':
+      e.status===429?'操作过于频繁，请稍后重试。':
+      e.status===400?'请求无效，请核对填写内容、设备状态及限额。':'请求未完成，刷新核对节点状态后再试。';
+    if (auth || !$('login').hidden) return exit(reason);
+    text('notice',reason);
+  } finally {
+    if (s===session) {s.busy=false;controls(s);}
+  }
+}
+function list(id, items, describe) {
+  const ul=$(id);
+  ul.replaceChildren();
+  if (!items.length) text(id,'暂无记录');
+  for (const item of items) {
+    const [title,sub,actions=[]]=describe(item);
+    const row=document.createElement('li');
+    const name=document.createElement('div');
+    name.className='fill';
+    name.textContent=title;
+    const detail=document.createElement('small');
+    detail.textContent=sub;
+    name.append(detail);
+    row.append(name);
+    for (const action of actions) {
+      const button=document.createElement('button');
+      button.textContent=labels.get(action);
+      if (action==='revoke') button.className='danger';
+      button.onclick=()=>manage(action,item);
+      row.append(button);
+    }
+    ul.append(row);
+  }
+}
+async function refresh(s) {
+  const data=await api(s,'status');
+  if (s!==session) return;
+  const {devices,metrics:m,online,audit,now}=data;
+  const expired=d=>d.expiresAt && d.expiresAt<=now;
+  s.deviceOnly=data.deviceOnly;
+  s.usable=devices.filter(d=>!d.blocked && !expired(d)).length;
+  text('updated','更新于 '+date(now));
+  text('build',location.host+' · v'+data.version+' · '+data.revision);
+  text('policy',(s.deviceOnly?'仅设备密钥':'允许共享密钥')+' · 有效 '+s.usable+'/'+devices.length);
+  text('mode',s.deviceOnly?'恢复共享密钥':'关闭共享密钥');
+  text('cpu',Number.isFinite(m.cpuPercent)?m.cpuPercent.toFixed(1)+'%':'—');
+  text('memory',bytes(m.memoryBytes));
+  text('connections',m.connections??'—');
+  text('sessions',m.sessions??'—');
+  for (const dir of ['rx','tx']) {
+    const rate=m[dir+'Bps'];
+    text(dir,Number.isFinite(rate)?bytes(rate)+'/s':'—');
+    text(dir+'Total','累计 '+bytes(m[dir+'Bytes']));
+  }
+  text('uptime',Number.isFinite(m.uptimeSecs)?Math.floor(m.uptimeSecs/3600)+'h '+Math.floor(m.uptimeSecs/60)%60+'m':'—');
+  text('count',online.length);
+  list('online',online,d=>[d.id,date(d.at)]);
+  list('audit',audit,e=>[(labels.get(e.action)||e.action)+(e.id?' · '+e.id:''),date(e.at)]);
+  list('devices',devices,d=>{
+    const status=expired(d)?'已过期':d.blocked?'已封禁':'正常';
+    const detail=[status,d.id,'有效期 '+(d.expiresAt?date(d.expiresAt):'长期'),
+      '并发 '+(d.maxConnections||'默认'),'速率 '+(d.rateKbps?d.rateKbps+' kbps':'默认')];
+    if (d.graceUntil>now) detail.push('旧密钥可用至 '+date(d.graceUntil));
+    if (d.publicKeyHex) detail.push('公钥 '+d.publicKeyHex.slice(0,10)+'…');
+    return [d.label,detail.join(' · '),expired(d)?['revoke']:
+      ['limits',...(d.blocked?['unblock']:['rotate','block']),'revoke']];
+  });
+}
+async function issue(s, action, data) {
+  const grant=await api(s,action,data);
+  if (s!==session) return;
+  $('token').value=grant.token;
+  $('result').hidden=false;
+  $('grant').reset();
+  closeEdit();
+  await refresh(s);
+}
+function closeEdit() {
+  if (session) session.edit=null;
+  $('edit').hidden=true;
+  $('edit').reset();
+  text('editTitle','');
+}
+function manage(action,d) {
+  if (!session || session.busy) return;
+  if (!applyReady(session)) return text('notice','请先保存并清除密钥，或关闭正在编辑的表单。');
+  if (action==='limits' || action==='rotate') {
+    session.edit={id:d.id,action};
+    const rotate=action==='rotate';
+    text('editTitle',labels.get(action)+' · '+d.label+' · '+d.id);
+    $('graceField').hidden=$('grace').disabled=!rotate;
+    $('limitFields').hidden=$('newLimit').disabled=$('newRate').disabled=rotate;
+    $('newLimit').value=d.maxConnections;
+    $('newRate').value=d.rateKbps;
+    $('edit').hidden=false;
+    controls(session);
+    $(rotate?'grace':'newLimit').focus();
+    return;
+  }
+  if (!confirm(labels.get(action)+'设备 '+d.label+'（'+d.id+'）？'+(action==='revoke'?'此操作不可撤销。':''))) return;
+  run(async s=>{await api(s,action,{id:d.id});await refresh(s);});
+}
+$('auth').onsubmit=e=>{
+  e.preventDefault();
+  const password=$('secret').value.trim();
+  const otp=$('otp').value;
+  $('auth').reset();
+  if (!password || session) return;
+  session={abort:new AbortController()};
+  run(async s=>{
+    const grant=await api(s,'login',{otp},password);
+    if (session!==s) return;
+    const remaining=grant.expiresAt-grant.now;
+    if (!grant.ok || !grant.session || !(remaining>0 && remaining<=3600000)) throw new Error();
+    s.token=grant.session;
+    timer=setTimeout(()=>exit('管理会话已到期，请重新登录。'),remaining);
+    await refresh(s);
+    if (s!==session) return;
+    $('login').hidden=true;
+    $('dashboard').hidden=$('logout').hidden=false;
+  });
+};
+$('grant').onsubmit=e=>{
+  e.preventDefault();
+  if (!session || !applyReady(session)) return;
+  run(s=>issue(s,'issue',{label:$('label').value.trim(),ttlSeconds:$('ttl').valueAsNumber,
+    maxConnections:$('limit').valueAsNumber,rateKbps:$('rate').valueAsNumber,publicKeyHex:$('pub').value.trim().toLowerCase()}));
+};
+$('edit').onsubmit=e=>{
+  e.preventDefault();
+  if (!session?.edit) return;
+  const {id,action}=session.edit;
+  if (!confirm(labels.get(action)+' '+id+'？可能影响现有连接。')) return;
+  run(async s=>{
+    if (action==='rotate') return issue(s,action,{id,graceSeconds:$('grace').valueAsNumber});
+    await api(s,action,{id,maxConnections:$('newLimit').valueAsNumber,rateKbps:$('newRate').valueAsNumber});
+    if (session!==s) return;
+    closeEdit();
+    await refresh(s);
+  });
+};
+$('cancel').onclick=()=>{closeEdit();if(session) controls(session);};
+$('refresh').onclick=()=>run(refresh);
+$('clear').onclick=()=>{clearToken();if(session) controls(session);};
+$('copy').onclick=async()=>{
+  const value=$('token').value;
+  if (!value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+    if ($('token').value===value) text('copied','已复制，清除页面不会清空剪贴板。');
+  } catch {
+    if ($('token').value===value) { $('token').select();text('copied','请手动复制已选中的密钥。'); }
+  }
+};
+$('mode').onclick=()=>run(async s=>{
+  if (!confirm(s.deviceOnly?'所有共享密钥持有者都可重新接入，确认？':'请先确认两端均已配置独立设备密钥，继续？')) return;
+  await api(s,'mode',{deviceOnly:!s.deviceOnly});
+  await refresh(s);
+});
+$('logout').onclick=()=>{
+  if (session?.token) api({token:session.token,abort:new AbortController()},'logout',{}).catch(()=>{});
+  exit();
+};
+window.addEventListener('pagehide',()=>exit());
+</script>
+</body>
+</html>

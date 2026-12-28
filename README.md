@@ -1,7 +1,8 @@
 # KuKu Relay (`kuku-relay`)
 
-[![CI & Release](https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml/badge.svg)](https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-relay)](https://github.com/kukuvm/kuku-relay/releases/latest)
+[![CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml/badge.svg)](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/youfak/kuku-relay)](https://github.com/youfak/kuku-relay/releases/latest)
+[![Docker · GHCR](https://github.com/youfak/kuku-relay/actions/workflows/docker.yml/badge.svg)](https://github.com/youfak/kuku-relay/actions/workflows/docker.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **English** | [简体中文](./README.zh-CN.md)
@@ -18,13 +19,13 @@ Open-source, high-concurrency dual-channel relay and peer discovery server for *
 
 **No VPS?** See the [Cloudflare Workers + Durable Objects guide](./cloudflare/README.md) for private WSS and KRP-HTTP relaying, WebSocket hibernation, targeted lookup, UDP punch signaling and external STUN discovery. Free-tier quotas apply. Native UDP relay, same-port STUN and community mode require the native server described below.
 
-Use a matching build of [youfak/kuku-remote](https://github.com/youfak/kuku-remote) for same-node HTTPS long-poll fallback in Auto mode and policy-filtered public STUN hints. The official packages and images below refer to the upstream Rust service.
+Use a matching build of [youfak/kuku-remote](https://github.com/youfak/kuku-remote) for same-node HTTPS long-poll fallback in Auto mode and policy-filtered public STUN hints.
 
-**[Latest community release](https://github.com/youfak/kuku-relay/releases/latest):** Push to `main` or run [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) on `main` in `build` mode. Once Linux x64/ARM64, macOS Intel/Apple Silicon, Windows x64 and Cloudflare packages all pass verification, the workflow publishes `community-v<four-part-version>-r<run-number>` and `SHA256SUMS`. Artifacts are also retained for 14 days. Community publishing does not push Docker images or deploy Workers.
+**[Latest community release](https://github.com/youfak/kuku-relay/releases/latest):** Push to `main` or run [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) on `main` in `build` mode. Once Linux x64/ARM64, macOS Intel/Apple Silicon, Windows x64 and Cloudflare packages all pass verification, the workflow publishes `community-v<four-part-version>-r<run-number>` and `SHA256SUMS`. Artifacts are also retained for 14 days. Docker publishing is independent. Worker packages are not deployed by this job.
 
 [Sync upstream](https://github.com/youfak/kuku-relay/actions/workflows/sync-upstream.yml) checks `kukuvm/kuku-relay:main` every six hours or on demand. It skips unchanged revisions and stops on conflicts, downgrades or changes to GitHub automation. Successful merges trigger community builds and releases. Cloudflare Git deployments follow their own settings.
 
-The [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) and container images below are upstream releases.
+The scripts and images below default to the `youfak/kuku-relay` community build, separate from [upstream releases](https://github.com/kukuvm/kuku-relay/releases/latest).
 
 <p align="center">
   <img src="./assets/demo-relay-quickstart.gif" alt="KuKu Relay Quick Start & Health Check Demo" width="820" />
@@ -60,28 +61,28 @@ The [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) and 
 
 ## Quick Start (GitHub Releases One-Click Script)
 
-The installer downloads the prebuilt binary from [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) (automatically falling back to `https://downloads.kukuvm.com/kuku-relay` when GitHub is unreachable) and strictly verifies its 64-hex `.sha256` checksum before starting:
+The installer downloads a prebuilt binary from [community GitHub Releases](https://github.com/youfak/kuku-relay/releases/latest) and verifies its `.sha256` checksum. Install and upgrade scripts accept `KUKU_RELAY_REPO` to select a repository and do not fall back to the upstream download site:
 
 ```bash
 # Mode A (Default): Private Self-Hosted Mode on port 17690
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --systemd
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --systemd
 
 # NAT VPS mapping (internal port 21080 mapped from external port 52180)
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 21080 --public-port 52180 --systemd
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 21080 --public-port 52180 --systemd
 
 # Mode B: Join (or switch into) Community Contributed Pool Mode via single-use token (dual-signed auto-update ON by default; add --no-auto-update to lock OFF)
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --enroll-token <ENROLL_TOKEN> --systemd
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --enroll-token "$KUKU_ENROLL_TOKEN" --systemd
 
 # Switch back in-place from Contributed Mode -> Private Self-Hosted Mode (archives contributed state cleanly)
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --self-hosted --systemd
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/install.sh | sudo bash -s -- --port 17690 --self-hosted --systemd
 ```
 
 Or download and verify the GitHub Release binary directly:
 
 ```bash
 # Linux x86_64 (also available: linux-aarch64, darwin-arm64, darwin-x86_64, windows-x86_64.exe)
-curl -fLO https://github.com/kukuvm/kuku-relay/releases/latest/download/kuku-relay-linux-x86_64
-curl -fLO https://github.com/kukuvm/kuku-relay/releases/latest/download/kuku-relay-linux-x86_64.sha256
+curl -fLO https://github.com/youfak/kuku-relay/releases/latest/download/kuku-relay-linux-x86_64
+curl -fLO https://github.com/youfak/kuku-relay/releases/latest/download/kuku-relay-linux-x86_64.sha256
 sha256sum -c kuku-relay-linux-x86_64.sha256
 
 install -m 0755 kuku-relay-linux-x86_64 /usr/local/bin/kuku-relay
@@ -92,35 +93,34 @@ Copy the printed one-line **`Import Code`** (`kuku-relay://v1/...`) and paste it
 
 ---
 
-## Quick Start (Docker / GHCR)
+## Docker / GHCR (VPS)
+
+**Image:** `ghcr.io/youfak/kuku-relay:latest` for `linux/amd64` and `linux/arm64`. The independent [Docker · GHCR workflow](https://github.com/youfak/kuku-relay/actions/workflows/docker.yml) runs on pushes to `main`, after upstream sync merges new commits, or via **Run workflow → main** in `youfak/kuku-relay`. It tests Rust, builds on native runners, checks both images (version, non-root user, writable state and health), then verifies the multi-architecture index before promoting the current main revision. It does not wait for macOS or restart VPS containers.
+
+- Tags: `latest`, `v<four-part-version>` and `sha-<full 40-character commit>`. A rebuild can change a tag, including the same version. To pin an exact release, copy the index digest from the workflow summary into `.env` as `KUKU_RELAY_IMAGE=ghcr.io/youfak/kuku-relay@sha256:<64 hex digits>`.
+- First publish: Actions uses `GITHUB_TOKEN` with `packages: write`. If a package already exists, give this repository write access in **Manage Actions access**. Check [package visibility](https://github.com/users/youfak/packages/container/kuku-relay): a public repository does not guarantee public images. For anonymous pulls choose **Package settings → Change visibility → Public**. For private images, [sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) on the VPS with a classic PAT granting `read:packages` and `docker login ghcr.io --username USER --password-stdin`. An authorization error does not trigger a fallback to upstream.
+
+### Compose: new install or migration from the official image
+
+1. **Existing VPS:** before changing `ghcr.io/kukuvm/kuku-relay:latest`, record the running image digest and back up your Compose file, protected `.env` and named volume. Keep the project directory/name, container name, `/data` volume (default `kuku-relay-state`), TCP/UDP mappings, relay key, TLS mounts and proxy settings. Recreating a container briefly interrupts connections; try one node first.
+2. Use this repository’s [docker-compose.yml](docker-compose.yml) and [docker-manage.sh](scripts/docker-manage.sh) in the same layout. For a custom single-service file export `KUKU_RELAY_COMPOSE_FILE` with its absolute path and add the matching `-f` option to raw `docker compose` commands below. The `image:` field must be `"${KUKU_RELAY_IMAGE:-ghcr.io/youfak/kuku-relay:latest}"`. Copy the optional admin environment mappings too; changing the image alone does not pass new variables into a container.
+3. Set `KUKU_RELAY_KEY` in a private, untracked `.env` (mode `0600`). Keep an existing strong key, or generate one with `openssl rand -hex 32`. Replace any sample key and update clients if it changes. For optional [native administration](docs/native-admin.md), use `self-hosted`, an independent `KUKU_ADMIN_KEY` (32–256 visible ASCII characters, excluding the `krd_` and `krb_` prefixes), optional `KUKU_ADMIN_TOTP_SECRET` and **HTTPS** at `https://relay.example.com/admin`. Persist `/data/admin.json` on a volume writable by the non-root container user. Keep a TLS-terminating proxy’s HTTP backend private.
+
+From the project directory (Bash, Python 3, `flock`, Buildx and Docker Compose v2 supporting `up --wait`):
 
 ```bash
-# Mode A: Private Self-Hosted Mode (multi-arch linux/amd64 & linux/arm64)
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --pull
-
-# NAT port mapping
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 21080 --public-port 52180 --pull
-
-# Mode B: Join (or switch into) Community Contributed Pool Mode (persists credentials in volume kuku-relay-state)
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --enroll-token <ENROLL_TOKEN> --pull
-
-# Switch container back to Private Self-Hosted Mode (wipes contributed state in volume)
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --self-hosted --pull
+docker compose config --quiet
+bash scripts/docker-manage.sh check
+bash scripts/docker-manage.sh update
+docker compose ps kuku-relay
+docker compose exec -T kuku-relay /opt/kuku-relay/bin/kuku-relay --version
 ```
 
-### Using Docker Compose (`docker-compose.yml`)
+`check` compares local and registry information without pulling. `update` pulls by digest, checks version metadata and the binary, retains the previous local image, and attempts to restore it if health verification fails. Test a real client connection before updating other nodes.
 
-```bash
-# Download or use the repository's docker-compose.yml
-curl -fsSL -O https://raw.githubusercontent.com/kukuvm/kuku-relay/main/docker-compose.yml
+**Configuration-only changes:** `update` skips recreation when the image digest matches. Pin the current digest in `.env`, then run `docker compose up -d --no-deps --wait kuku-relay` to apply key or proxy changes.
 
-# Set KUKU_RELAY_KEY in a protected .env file before starting
-docker compose up -d
-
-# Pull latest image & recreate / tear down container + state volume
-docker compose pull && docker compose up -d
-docker compose down -v
-```
+**Without Compose:** provide `KUKU_RELAY_KEY` via the environment and run `bash scripts/docker-start.sh --pull`. Use `--build` explicitly for a local source build. Replacing an existing standalone container requires `--upgrade` and all original settings; never mix this with Compose management.
 
 > **Native TLS & Zero-Downtime Certificate Hot-Reload**: To enable `wss://` directly on `kuku-relay` without a reverse proxy, place your domain certificate & key in a directory (supports `fullchain.pem + privkey.pem`, `cert.pem + key.pem`, `tls.crt + tls.key`, etc.) and uncomment `- ./certs:/certs:ro` + `RELAY_TLS_CERT_DIR: "/certs"` in `docker-compose.yml` (or pass `--tls-cert-dir /etc/letsencrypt/live/<domain>` to `docker-start.sh` / `install.sh`). `kuku-relay` checks for certificate updates every 30s and hot-reloads without dropping active connections!
 >
@@ -129,7 +129,7 @@ docker compose down -v
 > ```yaml
 > services:
 >   kuku-relay:
->     image: ghcr.io/kukuvm/kuku-relay:latest
+>     image: "${KUKU_RELAY_IMAGE:-ghcr.io/youfak/kuku-relay:latest}"
 >     restart: unless-stopped
 >     ports:
 >       - "17690:17690/udp" # Required for built-in STUN & P2P hole-punching
@@ -152,29 +152,30 @@ docker compose down -v
 >     networks:
 >       - traefik
 > ```
->
-> If `docker pull ghcr.io/kukuvm/kuku-relay:latest` fails with `unauthorized` (e.g. stale local GHCR credentials or private package permissions), run `docker logout ghcr.io` or use `scripts/docker-start.sh` above, which automatically falls back to building a runtime image from the SHA-256 verified static release binary.
 
 ---
 
 ## Upgrading (Self-Hosted Manual & Contributed Dual-Signed Auto-Update)
 
-- **Private Self-Hosted Mode (`auto_update_enabled = false`)**: Never performs background update checks or outbound cloud requests. Upgrades happen strictly when initiated by the server administrator via `upgrade.sh`.
+- **Private Self-Hosted Mode (`auto_update_enabled = false`)**: Never performs background update checks or outbound cloud requests. Upgrades happen strictly when initiated by the server administrator via `upgrade.sh` for native binaries or an explicit image update for Docker.
 - **Community Contributed Mode (`auto_update_enabled = true` by default)**: Verifies BOTH the Cloud Authority Ed25519 signature and the hardcoded Air-Gapped Offline Cold Release Ed25519 signature (`OFFICIAL_OFFLINE_RELEASE_PUBKEY_HEX`), pins DNS per hop against SSRF, drains active sessions gracefully, and automatically rolls back to `.prev` on 2 consecutive startup failures. Pass `--no-auto-update` (or `RELAY_AUTO_UPDATE=false`) to lock auto-update OFF locally at any time.
 
 ```bash
 # Check installed version vs latest GitHub Release (no changes made)
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/upgrade.sh | bash -s -- --check
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/upgrade.sh | bash -s -- --check
 
 # Verify SHA-256 checksum, upgrade from GitHub Releases, and restart systemd service if active
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/upgrade.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/upgrade.sh | sudo bash
 ```
 
-For Docker deployments:
+**Compose upgrades and rollback:** run `bash scripts/docker-manage.sh update` in the original project directory. To revert a deployment only:
 
 ```bash
-RELAY_PORT=17690 KUKU_RELAY_KEY=your-saved-key bash scripts/docker-start.sh --upgrade
+# Only if reverting: restore the previously retained local image without GHCR access
+bash scripts/docker-manage.sh rollback
 ```
+
+The script retains one prior image under `kuku-relay-rollback:<container-name>`. Rollback only changes the image: it reuses the current configuration and data and never rewrites `.env`. To pin a specific revision, set `KUKU_RELAY_IMAGE` in `.env` to its digest reference and run `update`; otherwise a later manual `docker compose up` may select `latest` again. If reverting to upstream, review the original configuration and client credentials: the official image lacks this fork’s admin features.
 
 ---
 
@@ -184,28 +185,27 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=your-saved-key bash scripts/docker-start.sh --up
 
 ```bash
 # Full uninstall: stops and removes systemd service, background daemon, binaries,
-# /etc/kuku-relay, /var/lib/kuku-relay, kuku-relay system user, and Docker container/volume
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash
+# /etc/kuku-relay, /var/lib/kuku-relay, kuku-relay system user, and Docker container (keeps its named volume)
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/uninstall.sh | sudo bash
 
 # Keep configuration & Access Key for a future reinstall (--keep-config)
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --keep-config
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --keep-config
 
 # Preview planned cleanup without modifying anything (--dry-run); add --purge to remove local Docker images
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --dry-run
 
 # Or pass --uninstall directly to install.sh
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/install.sh | sudo bash -s -- --uninstall
 ```
 
 ### 2. Docker / Docker Compose Uninstall
 
 ```bash
-# Remove container and volume kuku-relay-state (add --keep-data to preserve volume, --purge-image to remove images)
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --uninstall
+# Compose: stop and remove only the relay container; keep the named volume
+docker compose rm --stop kuku-relay
 
-# Or with Docker Compose / Docker CLI
-docker compose down -v
-# Or: docker rm -f kuku-relay && docker volume rm kuku-relay-state
+# Standalone docker-start.sh deployments only: keep the state volume
+bash scripts/docker-start.sh --uninstall
 ```
 
 ### 3. Manual Step-by-Step Uninstall (systemd)
@@ -256,7 +256,7 @@ sudo userdel kuku-relay 2>/dev/null || true
 ## Build from Source
 
 ```bash
-git clone https://github.com/kukuvm/kuku-relay.git
+git clone https://github.com/youfak/kuku-relay.git
 cd kuku-relay
 cargo build --release --locked
 cargo test --locked

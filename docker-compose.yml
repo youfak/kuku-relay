@@ -1,8 +1,9 @@
 services:
   kuku-relay:
-    image: ghcr.io/kukuvm/kuku-relay:latest
+    image: "${KUKU_RELAY_IMAGE:-ghcr.io/youfak/kuku-relay:latest}"
     container_name: ${KUKU_RELAY_CONTAINER:-kuku-relay}
     restart: unless-stopped
+    stop_grace_period: "${KUKU_RELAY_STOP_GRACE:-30s}"
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -19,6 +20,18 @@ services:
       # Set your own >= 8 char Access Key before running `docker compose up -d`.
       RELAY_MODE: "${RELAY_MODE:-self-hosted}"
       KUKU_RELAY_KEY: "${KUKU_RELAY_KEY:?Set a private KUKU_RELAY_KEY before starting}"
+      # 可选管理面板。管理凭据与中继凭据必须不同；不要将 .env 提交到仓库。
+      KUKU_ADMIN_KEY: "${KUKU_ADMIN_KEY:-}"
+      KUKU_ADMIN_TOTP_SECRET: "${KUKU_ADMIN_TOTP_SECRET:-}"
+      KUKU_ADMIN_SESSION_SECONDS: "${KUKU_ADMIN_SESSION_SECONDS:-900}"
+      KUKU_ADMIN_STATE_FILE: "${KUKU_ADMIN_STATE_FILE:-/data/admin.json}"
+      RELAY_MAX_CONNECTIONS: "${RELAY_MAX_CONNECTIONS:-0}"
+      RELAY_MAX_SESSIONS: "${RELAY_MAX_SESSIONS:-0}"
+      RELAY_SHUTDOWN_GRACE: "${RELAY_SHUTDOWN_GRACE:-8}"
+      RELAY_TLS_ONLY: "${RELAY_TLS_ONLY:-false}"
+      RELAY_PUBLIC_URL: "${RELAY_PUBLIC_URL:-}"
+      RELAY_TRUST_PROXY: "${RELAY_TRUST_PROXY:-false}"
+      RELAY_PROXY_TLS: "${RELAY_PROXY_TLS:-false}"
       # Mode B: Community Contributed Mode (comment out RELAY_MODE/KUKU_RELAY_KEY above and set below):
       # RELAY_MODE: "contributed"
       # KUKU_ENROLL_TOKEN: "<ENROLL_TOKEN>"
@@ -33,9 +46,7 @@ services:
       # Optional Reverse Proxy TLS (Traefik / Caddy / Nginx terminating HTTPS/WSS):
       # Set RELAY_TRUST_PROXY=true and RELAY_PUBLIC_URL=wss://relay.example.com so startup logs
       # and the kuku-relay://v1/... Import Code advertise the public wss:// domain.
-      # RELAY_TRUST_PROXY: "true"
-      # RELAY_PROXY_TLS: "true"
-      # RELAY_PUBLIC_URL: "wss://relay.example.com"
+      # Set the three variables above in .env. Leave RELAY_TLS_ONLY=false for HTTP backends.
     volumes:
       - kuku-relay-state:/data
       # Mount host certificate folder read-only for native TLS (uncomment together with RELAY_TLS_CERT_DIR):

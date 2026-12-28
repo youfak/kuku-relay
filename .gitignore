@@ -1,5 +1,7 @@
 /target
 /.env
+/data/admin.json
+/data/.admin-*.tmp
 /*.log
 /*.pid
 .DS_Store

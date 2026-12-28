@@ -12,6 +12,7 @@
 //!   and the `KRP-UDP` datagram fast-path.
 
 pub mod ext;
+mod admin;
 pub(crate) mod http_relay;
 mod listener;
 pub use listener::{ListenerOptions, serve_dual_mode_listener, serve_relay_listener};
@@ -202,10 +203,10 @@ pub(crate) enum RelayEndpoint {
 }
 
 type PendingBridgeLease = Option<(watch::Receiver<bool>, PrimaryBridgeGuard)>;
-type PendingPeerBundle = (RelayEndpoint, String, u64, u32, PendingBridgeLease);
+type PendingPeerBundle = (RelayEndpoint, admin::PeerAuth, u64, u32, PendingBridgeLease);
 
 struct PendingSession {
-    host_slot: Option<(oneshot::Sender<PendingPeerBundle>, String, u64, u32)>,
+    host_slot: Option<oneshot::Sender<PendingPeerBundle>>,
     controller_slot: Option<oneshot::Sender<PendingPeerBundle>>,
     created_at_ms: u64,
 }
@@ -214,7 +215,7 @@ impl PendingSession {
     fn is_live(&self) -> bool {
         self.host_slot
             .as_ref()
-            .is_some_and(|(tx, _, _, _)| !tx.is_closed())
+            .is_some_and(|tx| !tx.is_closed())
             || self
                 .controller_slot
                 .as_ref()
@@ -626,6 +627,7 @@ impl Drop for PrimaryBridgeGuard {
 }
 
 struct UdpSessionPair {
+    limits: admin::Limits,
     host_bind_mac: [u8; 16],
     ctrl_bind_mac: [u8; 16],
     host_addr: Option<SocketAddr>,
@@ -692,8 +694,9 @@ impl AuthFailures {
 }
 
 pub struct RelayState {
+    admin: std::sync::OnceLock<Arc<admin::Manager>>,
     pub config: RelayConfig,
-    expected_key: String,
+    tcp_connections: Arc<AtomicUsize>,
     expected_key_sha256: [u8; 32],
     max_sessions: usize,
     max_session_kbps: u32,
@@ -971,7 +974,7 @@ pub fn build_tls_acceptor_from_pem(
 
 impl RelayState {
     pub fn try_new(mut config: RelayConfig) -> Result<Arc<Self>, String> {
-        let (clean_key, expected_key_sha256) = if let Some(ref contrib) = config.contributed {
+        let expected_key_sha256 = if let Some(ref contrib) = config.contributed {
             if contrib.node_id.trim().is_empty() || contrib.ticket_secret.trim().len() < 8 {
                 return Err("ContributedRelayConfig requires non-empty node_id and ticket_secret (>= 8 chars)".into());
             }
@@ -984,12 +987,12 @@ impl RelayState {
             {
                 config.server_pubkey_hex = Some(pk.to_owned());
             }
-            (String::new(), [0u8; 32])
+            [0u8; 32]
         } else {
             let k = validate_access_key(config.access_key.as_deref())?;
             let h = sha256_bytes(k.as_bytes());
-            config.access_key = Some(k.clone());
-            (k, h)
+            config.access_key = Some(k);
+            h
         };
         let max_sessions = config.max_sessions;
         let max_session_kbps = config.max_session_kbps;
@@ -1064,7 +1067,8 @@ impl RelayState {
 
         let state = Arc::new(Self {
             config,
-            expected_key: clean_key,
+            tcp_connections: Arc::default(),
+            admin: std::sync::OnceLock::new(),
             expected_key_sha256,
             max_sessions,
             max_session_kbps,
@@ -2011,14 +2015,14 @@ pub fn spawn_udp_relay(
                     return None;
                 }
             }
-            if dir == 0 && pair.ctrl_addr == Some(src_addr) {
+            if dir == 0 && pair.ctrl_addr == Some(src_addr) && pair.limits.udp(n) {
                 if let Some(ref m) = pair.meter
                     && !m.try_record_relayed_bytes(n as u64, true)
                 {
                     return None;
                 }
                 pair.host_addr
-            } else if dir == 1 && pair.host_addr == Some(src_addr) {
+            } else if dir == 1 && pair.host_addr == Some(src_addr) && pair.limits.udp(n) {
                 if let Some(ref m) = pair.meter
                     && !m.try_record_relayed_bytes(n as u64, false)
                 {
@@ -3116,7 +3120,7 @@ pub fn build_router(state: Arc<RelayState>) -> Router {
         )
         .layer(DefaultBodyLimit::max(DIAG_MAX_BYTES));
 
-    Router::new()
+    let app = Router::new()
         .route("/healthz", get(api_healthz))
         .route("/v1/healthz", get(api_healthz))
         .route("/v1/node/cert", get(api_node_cert))
@@ -3133,8 +3137,14 @@ pub fn build_router(state: Arc<RelayState>) -> Router {
         .merge(http_relay::http_relay_routes())
         .merge(diag_routes)
         .merge(stream_routes)
-        .layer(axum::middleware::from_fn(relay_cors_middleware))
-        .with_state(state)
+        .layer(axum::middleware::from_fn(relay_cors_middleware));
+    let app = if state.admin.get().is_some() {
+        app.layer(axum::middleware::from_fn_with_state(state.clone(), admin::guard))
+            .merge(admin::router(state.clone()))
+    } else {
+        app
+    };
+    app.with_state(state)
 }
 
 #[derive(Deserialize, Default)]
@@ -3204,7 +3214,7 @@ async fn verify_access_key_guarded(
         return None;
     }
 
-    if !state.verify_key_constant_time(provided) {
+    if !state.verify_key_constant_time(provided) && !state.admin.get().is_some_and(|m| m.valid_device(provided)) {
         state.record_ip_auth_failure(peer_ip).await;
         return Some(
             (
@@ -3865,7 +3875,7 @@ async fn has_live_pending_host_slot(state: &RelayState, room_id: &str) -> bool {
         q.iter().any(|s| {
             s.host_slot
                 .as_ref()
-                .is_some_and(|(tx, _, _, _)| !tx.is_closed())
+                .is_some_and(|tx| !tx.is_closed())
         })
     })
 }
@@ -4158,9 +4168,13 @@ async fn ws_self_hosted_signal_upgrade(
     if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
         return resp;
     }
+    let auth = match admin::PeerAuth::reserve(&state, extract_request_token(&headers, &q.token).to_owned()) {
+        Ok(auth) => auth,
+        Err(status) => return status.into_response(),
+    };
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
-        .on_upgrade(move |socket| handle_self_hosted_signal_ws(socket, state, observed_ip))
+        .on_upgrade(move |socket| handle_self_hosted_signal_ws(socket, state, observed_ip, auth))
 }
 
 fn classify_failed_signal_envelope(txt: &str, deser_err: &serde_json::Error) -> Option<SelfHostedSignalEnvelope> {
@@ -4222,7 +4236,10 @@ async fn handle_self_hosted_signal_ws(
     socket: WebSocket,
     state: Arc<RelayState>,
     observed_ip: String,
+    auth: admin::PeerAuth,
 ) {
+    let cancelled = auth.cancelled();
+    tokio::pin!(cancelled);
     let conn_id = state.next_signal_conn_id.fetch_add(1, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<SelfHostedSignalEnvelope>(32);
@@ -4247,6 +4264,7 @@ async fn handle_self_hosted_signal_ws(
 
         tokio::select! {
             biased;
+            _ = &mut cancelled => break,
             maybe_out = out_rx.recv() => {
                 let Some(env) = maybe_out else {
                     break;
@@ -4716,8 +4734,12 @@ async fn ws_relay_upgrade(
             {
                 return resp;
             }
-            (state.expected_key.clone(), 0, 0)
+            (provided.to_owned(), 0, 0)
         };
+    let verified_tok = match admin::PeerAuth::reserve(&state, verified_tok) {
+        Ok(auth) => auth,
+        Err(status) => return status.into_response(),
+    };
 
     if is_substream {
         if !state.try_register_substream(base_sid, clean_sid) {
@@ -5190,7 +5212,7 @@ pub(crate) async fn handle_relay_pair(
     state: Arc<RelayState>,
     session_id: String,
     role: String,
-    peer_token: String,
+    peer_token: admin::PeerAuth,
     max_bytes_grant: u64,
     ticket_max_kbps: u32,
 ) {
@@ -5214,12 +5236,13 @@ async fn handle_relay_pair_with_timeouts(
     state: Arc<RelayState>,
     session_id: String,
     role: String,
-    peer_token: String,
+    peer_token: impl Into<admin::PeerAuth>,
     max_bytes_grant: u64,
     ticket_max_kbps: u32,
     host_wait_timeout: Duration,
     ctrl_wait_timeout: Duration,
 ) {
+    let peer_token = peer_token.into();
     let (base_sid_str, sub_tag_opt) = split_substream_sid(&session_id);
     let is_media_lane_early = sub_tag_opt.is_some();
     let base_sid_owned = base_sid_str.to_owned();
@@ -5234,7 +5257,7 @@ async fn handle_relay_pair_with_timeouts(
                     let Some(mut entry) = queue.pop_front() else {
                         break;
                     };
-                    if let Some((host_tx, _htok, _hgrant, _hkbps)) = entry.host_slot.take()
+                    if let Some(host_tx) = entry.host_slot.take()
                         && let Some((ctrl_sock, ctrl_tok, ctrl_grant, ctrl_kbps)) = sock_opt.take()
                     {
                         let bridge_lease = if !is_media_lane_early {
@@ -5292,9 +5315,18 @@ async fn handle_relay_pair_with_timeouts(
                     created_at_ms: now,
                 });
                 drop(guard);
-                let res = wait_controller_for_host_join(ctrl_sock, rx, ctrl_wait_timeout)
-                    .await
-                    .map(
+                let http = match &ctrl_sock {
+                    RelayEndpoint::Http(hub) => Some(hub.clone()),
+                    _ => None,
+                };
+                let joined = tokio::select! {
+                    _ = ctrl_tok.cancelled() => {
+                        if let Some(hub) = http { hub.mark_peer_closed(); }
+                        None
+                    },
+                    result = wait_controller_for_host_join(ctrl_sock, rx, ctrl_wait_timeout) => result,
+                };
+                let res = joined.map(
                         |((host_ws, host_tok, host_grant, host_kbps, bridge_lease), ready_ctrl_ws)| {
                             (
                                 host_ws,
@@ -5376,13 +5408,17 @@ async fn handle_relay_pair_with_timeouts(
                     state.mark_primary_registered(&base_sid_owned);
                 }
                 q.push_back(PendingSession {
-                    host_slot: Some((tx, host_tok.clone(), host_grant, host_kbps)),
+                    host_slot: Some(tx),
                     controller_slot: None,
                     created_at_ms: now,
                 });
                 drop(guard);
-                let res = match tokio::time::timeout(host_wait_timeout, rx).await {
-                    Ok(Ok((ctrl_ws, ctrl_tok, ctrl_grant, ctrl_kbps, bridge_lease))) => Some((
+                let joined = tokio::select! {
+                    _ = host_tok.cancelled() => None,
+                    result = tokio::time::timeout(host_wait_timeout, rx) => result.ok().and_then(Result::ok),
+                };
+                let res = match joined {
+                    Some((ctrl_ws, ctrl_tok, ctrl_grant, ctrl_kbps, bridge_lease)) => Some((
                         host_sock,
                         ctrl_ws,
                         host_tok,
@@ -5695,6 +5731,7 @@ impl RelayEndpoint {
 
 #[allow(clippy::too_many_arguments)]
 async fn pump_one_way(
+    limits: admin::Limits,
     mut rx: RelayPeerRx,
     mut tx: RelayPeerTx,
     state: Arc<RelayState>,
@@ -5750,6 +5787,9 @@ async fn pump_one_way(
                     }
                     ControlFlow::Continue((None, _, _)) => {}
                     ControlFlow::Continue((Some(first_out), batch_pace_bytes, first_bytes)) => {
+                        if limits.limited() && !limits.pace(first_bytes as usize).await {
+                            break;
+                        }
                         if batch_pace_bytes > 0 {
                             let delay = if let Some(ref sl) = shared_lim {
                                 sl.consume(batch_pace_bytes)
@@ -5773,7 +5813,7 @@ async fn pump_one_way(
                                 // Cap micro-batch coalescing to <= 3 ready follow-up frames and
                                 // <= 48 KiB so live video frames flush immediately on 3M–5M links.
                                 for _ in 0..3 {
-                                    if batch_pace_bytes.saturating_add(extra_pace_bytes) >= 48 * 1024 {
+                                    if limits.limited() || batch_pace_bytes.saturating_add(extra_pace_bytes) >= 48 * 1024 {
                                         break;
                                     }
                                     let next_m = match rx.try_next_ready() {
@@ -5865,8 +5905,8 @@ async fn bridge_two_peers(
     ctrl_ep: RelayEndpoint,
     state: Arc<RelayState>,
     session_id: &str,
-    host_tok: &str,
-    ctrl_tok: &str,
+    host_tok: &admin::PeerAuth,
+    ctrl_tok: &admin::PeerAuth,
     max_bytes_grant: u64,
     ticket_max_kbps: u32,
     bridge_lease: PendingBridgeLease,
@@ -5922,6 +5962,7 @@ async fn bridge_two_peers(
         }
     };
 
+    let limits = admin::Limits::new(host_tok, ctrl_tok);
     let udp_sid = derive_udp_sid(session_id);
     let udp_sidx = (udp_sid as usize) & (SESSION_SHARDS - 1);
     if !is_media_lane
@@ -5930,8 +5971,9 @@ async fn bridge_two_peers(
         ug.insert(
             udp_sid,
             UdpSessionPair {
-                host_bind_mac: derive_udp_bind_mac(true, session_id, host_tok),
-                ctrl_bind_mac: derive_udp_bind_mac(false, session_id, ctrl_tok),
+                limits: limits.clone(),
+                host_bind_mac: derive_udp_bind_mac(true, session_id, &host_tok.token),
+                ctrl_bind_mac: derive_udp_bind_mac(false, session_id, &ctrl_tok.token),
                 host_addr: None,
                 ctrl_addr: None,
                 ticket_max_kbps: effective_kbps,
@@ -5956,6 +5998,7 @@ async fn bridge_two_peers(
     let (peer_stop_tx, peer_stop_rx) = tokio::sync::watch::channel(None);
 
     let mut h2c = tokio::spawn(pump_one_way(
+        limits.clone(),
         host_rx,
         ctrl_tx,
         Arc::clone(&state),
@@ -5967,6 +6010,7 @@ async fn bridge_two_peers(
         peer_stop_rx.clone(),
     ));
     let mut c2h = tokio::spawn(pump_one_way(
+        limits,
         ctrl_rx,
         host_tx,
         Arc::clone(&state),
@@ -5989,6 +6033,8 @@ async fn bridge_two_peers(
     } else {
         tokio::select! {
             biased;
+            _ = host_tok.cancelled() => { h2c.abort(); c2h.abort(); }
+            _ = ctrl_tok.cancelled() => { h2c.abort(); c2h.abort(); }
             _ = async {
                 match cancel_rx_opt.as_mut() {
                     Some(rx) => {
