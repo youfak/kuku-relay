@@ -910,39 +910,48 @@ pub fn spawn_tls_hot_reload_watcher(
     initial_fingerprint: [u8; 32],
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut last_fp = initial_fingerprint;
-        let poll_interval = interval.max(Duration::from_millis(50));
-        loop {
-            tokio::time::sleep(poll_interval).await;
-            match load_tls_source_with_fingerprint(&source) {
-                Ok((cert_pem, key_pem, fp, paths)) => {
-                    if fp != last_fp {
-                        match state.set_tls_pem(&cert_pem, &key_pem) {
-                            Ok(()) => {
-                                last_fp = fp;
-                                eprintln!(
-                                    "INFO: TLS certificate hot-reloaded from {} + {}",
-                                    paths.cert_path.display(),
-                                    paths.key_path.display()
-                                );
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "WARN: TLS certificate hot-reload skipped (keeping active certificate): {e}"
-                                );
-                            }
+    tokio::spawn(watch_tls_source(source, initial_fingerprint, interval, move |cert, key| {
+        state.set_tls_pem(cert, key)
+    }))
+}
+
+async fn watch_tls_source(
+    source: TlsCertSource,
+    initial_fingerprint: [u8; 32],
+    interval: Duration,
+    update: impl Fn(&str, &str) -> Result<(), String>,
+) {
+    let mut last_fp = initial_fingerprint;
+    let poll_interval = interval.max(Duration::from_millis(50));
+    loop {
+        tokio::time::sleep(poll_interval).await;
+        match load_tls_source_with_fingerprint(&source) {
+            Ok((cert_pem, key_pem, fp, paths)) => {
+                if fp != last_fp {
+                    match update(&cert_pem, &key_pem) {
+                        Ok(()) => {
+                            last_fp = fp;
+                            eprintln!(
+                                "INFO: TLS certificate hot-reloaded from {} + {}",
+                                paths.cert_path.display(),
+                                paths.key_path.display()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "WARN: TLS certificate hot-reload skipped (keeping active certificate): {e}"
+                            );
                         }
                     }
                 }
-                Err(e) => {
-                    eprintln!(
-                        "WARN: TLS certificate hot-reload poll failed (keeping active certificate): {e}"
-                    );
-                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "WARN: TLS certificate hot-reload poll failed (keeping active certificate): {e}"
+                );
             }
         }
-    })
+    }
 }
 
 pub fn build_tls_acceptor_from_pem(
@@ -3138,9 +3147,13 @@ pub fn build_router(state: Arc<RelayState>) -> Router {
         .merge(diag_routes)
         .merge(stream_routes)
         .layer(axum::middleware::from_fn(relay_cors_middleware));
-    let app = if state.admin.get().is_some() {
-        app.layer(axum::middleware::from_fn_with_state(state.clone(), admin::guard))
-            .merge(admin::router(state.clone()))
+    let app = if let Some(manager) = state.admin.get() {
+        let app = app.layer(axum::middleware::from_fn_with_state(state.clone(), admin::guard));
+        if manager.ingress.address().is_some() {
+            app
+        } else {
+            app.merge(admin::router(state.clone()))
+        }
     } else {
         app
     };
@@ -7628,9 +7641,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn single_port_tls_https_tunnel_self_hosted_and_contributed_quota_enforcement() {
-        const TEST_CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+    pub(super) const TEST_CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
 MIIBnDCCAUOgAwIBAgIUdpOlLbBOFghRg56HASHGLEdp8bowCgYIKoZIzj0EAwIw\n\
 HDEaMBgGA1UEAwwRS3VLdSBUZXN0IFJvb3QgQ0EwHhcNMjYxMjExMTQ0NzE0WhcN\n\
 MzYxMjA4MTQ0NzE0WjAcMRowGAYDVQQDDBFLdUt1IFRlc3QgUm9vdCBDQTBZMBMG\n\
@@ -7641,7 +7652,7 @@ HVHcNO8jNRfZ9DAfBgNVHSMEGDAWgBRsQsNJ8xYxdKU0HVHcNO8jNRfZ9DAKBggq\n\
 hkjOPQQDAgNHADBEAiAwf5KZ3BuNgO6ySfKZibj0zYHo2eIlSVkTM7A9aP1uDQIg\n\
 VEoO1hHFrOQ/SC9BQSUtSLdWpigXsnyKmCvUz5AND00=\n\
 -----END CERTIFICATE-----\n";
-        const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+    pub(super) const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
 MIIBxDCCAWugAwIBAgIUWsNuNYWqM5RR9EpQ9lgjUbcVx9IwCgYIKoZIzj0EAwIw\n\
 HDEaMBgGA1UEAwwRS3VLdSBUZXN0IFJvb3QgQ0EwHhcNMjYxMjExMTQ0NzE1WhcN\n\
 MjgwMTEyMTQ0NzE1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIB\n\
@@ -7653,12 +7664,14 @@ NO8jNRfZ9DAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZIzj0EAwID\n\
 RwAwRAIgET5owZL7Bc2GAknxymqOIINWIgOZeLe+sUb5NXbNXAsCIF2eWcNR5H0a\n\
 GulfriNkTsNIEKSYa2pgsISL/MVbfBD5\n\
 -----END CERTIFICATE-----\n";
-        const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+    pub(super) const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgupIS2yO2yEmpEaIF\n\
 iCrhLYaq/pnwIsOHTDtcS+PAcgShRANCAARJxB7NN2Ki2VeKQIKXQ8mvRxBixffR\n\
 fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
 -----END PRIVATE KEY-----\n";
 
+    #[tokio::test]
+    async fn single_port_tls_https_tunnel_self_hosted_and_contributed_quota_enforcement() {
         // 1. Private Self-Hosted Mode with single-port TLS (`https://` + plain `ws://` on same port!)
         let sh_key = "kuku_self_hosted_https_key_2026";
         let state = RelayState::new(RelayConfig {

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::sync::Mutex;
 
 mod access;
+mod ingress;
 mod metrics;
 mod policy;
 #[cfg(test)]
@@ -22,6 +23,8 @@ struct Sessions {
 }
 
 pub(crate) struct Manager {
+    pub(crate) ingress: ingress::Ingress,
+    pub(crate) tls: RwLock<Option<tokio_rustls::TlsAcceptor>>,
     password: [u8; 32],
     otp: Option<hmac::Key>,
     ttl_ms: u64,
@@ -43,7 +46,8 @@ impl RelayState {
         };
         let key = setting("KUKU_ADMIN_KEY", "")?;
         let otp = setting("KUKU_ADMIN_TOTP_SECRET", "")?;
-        if key.is_empty() && otp.is_empty() {
+        let ingress = ingress::Ingress::from_env()?;
+        if key.is_empty() && otp.is_empty() && ingress.address().is_none() {
             return Ok(());
         }
         self.enable_admin(
@@ -53,6 +57,7 @@ impl RelayState {
                 .parse()
                 .map_err(|_| "invalid KUKU_ADMIN_SESSION_SECONDS")?,
             setting("KUKU_ADMIN_STATE_FILE", "data/admin.json")?.into(),
+            ingress,
         )
     }
 
@@ -62,6 +67,7 @@ impl RelayState {
         otp: &str,
         seconds: u64,
         path: PathBuf,
+        ingress: ingress::Ingress,
     ) -> Result<(), String> {
         if self.config.contributed.is_some() {
             return Err("admin requires self-hosted mode".into());
@@ -92,6 +98,8 @@ impl RelayState {
             Some(hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &raw))
         };
         let manager = Manager {
+            ingress,
+            tls: RwLock::new(None),
             password: sha256_bytes(key.as_bytes()),
             otp,
             ttl_ms: seconds * 1000,
@@ -226,11 +234,26 @@ pub(super) fn router(state: Arc<RelayState>) -> Router<Arc<RelayState>> {
         .route("/admin/api/status", get(status))
         .route("/admin/api/{action}", post(change))
         .layer(DefaultBodyLimit::max(2048))
-        .layer(axum::middleware::from_fn_with_state(state, admin_gate))
+        .route_layer(axum::middleware::from_fn_with_state(state, admin_gate))
 }
 
-async fn admin_gate(State(state): State<Arc<RelayState>>, req: Request, next: Next) -> Response {
-    if !secure(&state, &req)
+async fn admin_gate(
+    State(state): State<Arc<RelayState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let ingress = &state
+        .admin
+        .get()
+        .expect("admin routes require manager")
+        .ingress;
+    // 独立端口不接受通用 RELAY_TRUST_PROXY 规则，域名模式仅信任本机代理。
+    let allowed = if ingress.address().is_some() {
+        ingress.authorize(&mut req)
+    } else {
+        secure(&state, &req)
+    };
+    if !allowed
         || req.uri().query().is_some()
         || matches!(
             header_text(req.headers(), "sec-fetch-site"),

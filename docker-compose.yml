@@ -21,6 +21,8 @@ services:
       RELAY_MODE: "${RELAY_MODE:-self-hosted}"
       KUKU_RELAY_KEY: "${KUKU_RELAY_KEY:?Set a private KUKU_RELAY_KEY before starting}"
       # 可选管理面板。管理凭据与中继凭据必须不同；不要将 .env 提交到仓库。
+      # 独立入口请用 scripts/admin-compose.sh，防止漏加载叠加配置时退回共享路由。
+      KUKU_ADMIN_MODE: "${KUKU_ADMIN_MODE:-shared}"
       KUKU_ADMIN_KEY: "${KUKU_ADMIN_KEY:-}"
       KUKU_ADMIN_TOTP_SECRET: "${KUKU_ADMIN_TOTP_SECRET:-}"
       KUKU_ADMIN_SESSION_SECONDS: "${KUKU_ADMIN_SESSION_SECONDS:-900}"

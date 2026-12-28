@@ -1,0 +1,11 @@
+https://{$KUKU_RELAY_DOMAIN} {
+	@relay path /v1/* /healthz
+	handle @relay {
+		reverse_proxy 127.0.0.1:{$RELAY_PUBLIC_PORT:17690} {
+			import origin {$KUKU_RELAY_DOMAIN}
+		}
+	}
+	handle {
+		respond 404
+	}
+}

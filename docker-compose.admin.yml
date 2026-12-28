@@ -1,0 +1,43 @@
+# Linux Docker Engine 专用。通过 scripts/admin-compose.sh 与原文件叠加，
+# 保留 /data 卷和对外 TCP/UDP 端口，不经 bridge/NAT 改写管理请求来源。
+services:
+  kuku-relay:
+    network_mode: host
+    ports: !reset []
+    environment:
+      RELAY_PORT: "${RELAY_PUBLIC_PORT:-17690}"
+      KUKU_ADMIN_MODE: "${KUKU_ADMIN_MODE:?Choose domain, ip or ssh}"
+      KUKU_ADMIN_PORT: "${KUKU_ADMIN_PORT:-17691}"
+      KUKU_ADMIN_BIND: "${KUKU_ADMIN_BIND:-}"
+      KUKU_ADMIN_DOMAIN: "${KUKU_ADMIN_DOMAIN:-}"
+      KUKU_ADMIN_IP_ALLOWLIST: "${KUKU_ADMIN_IP_ALLOWLIST:-}"
+      KUKU_RELAY_DOMAIN: "${KUKU_RELAY_DOMAIN:-}"
+
+  admin-caddy:
+    profiles: [domain]
+    image: caddy:2-alpine
+    network_mode: host
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    environment:
+      KUKU_ADMIN_DOMAIN: "${KUKU_ADMIN_DOMAIN:-}"
+      KUKU_ADMIN_PORT: "${KUKU_ADMIN_PORT:-17691}"
+      KUKU_ACME_EMAIL: "${KUKU_ACME_EMAIL:-}"
+      KUKU_RELAY_DOMAIN: "${KUKU_RELAY_DOMAIN:-}"
+      RELAY_PUBLIC_PORT: "${RELAY_PUBLIC_PORT:-17690}"
+    volumes:
+      - type: bind
+        source: ./deploy/admin/Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
+      - admin-caddy-data:/data
+      - admin-caddy-config:/config
+
+volumes:
+  admin-caddy-data:
+  admin-caddy-config:

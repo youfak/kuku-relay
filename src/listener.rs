@@ -36,7 +36,8 @@ struct TrackedTcp {
 
 impl Drop for TrackedTcp {
     fn drop(&mut self) {
-        self.count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.count
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -117,6 +118,77 @@ where
             "max-connections is too large",
         ));
     }
+    let public = serve_bound(listener, &state, app, options, None, shutdown);
+    let Some((manager, addr)) = state
+        .admin
+        .get()
+        .and_then(|m| m.ingress.address().map(|a| (m, a)))
+    else {
+        return public.await;
+    };
+
+    let dedicated = TcpListener::bind(addr).await.map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("could not bind admin listener at {addr}: {e}"),
+        )
+    })?;
+    let source = manager
+        .ingress
+        .cert_dir()
+        .map(|dir| crate::TlsCertSource::Dir(dir.to_owned()));
+    let install = |cert: &str, key: &str| -> Result<(), String> {
+        let acceptor = crate::build_tls_acceptor_from_pem(cert, key)?;
+        *manager.tls.write().map_err(|_| "admin TLS lock poisoned")? = Some(acceptor);
+        Ok(())
+    };
+    let fingerprint = if let Some(source) = &source {
+        let (cert, key, fp, _) =
+            crate::load_tls_source_with_fingerprint(source).map_err(io::Error::other)?;
+        install(&cert, &key).map_err(io::Error::other)?;
+        Some(fp)
+    } else {
+        None
+    };
+    // 管理端口独立设置连接上限、证书和路由，避免挤占中继会话或改变 WS 协议。
+    let admin_app = crate::admin::router(state.clone()).with_state(state.clone());
+    let admin_options = ListenerOptions {
+        tls_only: source.is_some(),
+        max_connections: 64,
+    };
+    let private = serve_bound(
+        dedicated,
+        &state,
+        admin_app,
+        admin_options,
+        Some(manager),
+        std::future::pending(),
+    );
+    eprintln!(
+        "INFO: separate admin listener at {addr}, TLS: {}",
+        source.is_some()
+    );
+    // 任一监听结束，另一端和证书轮询随之释放；不留下孤立的管理服务。
+    tokio::select! {
+        result = public => result,
+        result = private => result,
+        _ = async {
+            if let Some((source, fp)) = source.zip(fingerprint) {
+                crate::watch_tls_source(source, fp, Duration::from_secs(30), install).await;
+            }
+            std::future::pending::<()>().await
+        } => unreachable!(),
+    }
+}
+
+async fn serve_bound(
+    listener: TcpListener,
+    state: &RelayState,
+    app: Router,
+    options: ListenerOptions,
+    admin: Option<&crate::admin::Manager>,
+    shutdown: impl Future<Output = ()> + Send,
+) -> io::Result<()> {
     let capacity =
         (options.max_connections != 0).then(|| Arc::new(Semaphore::new(options.max_connections)));
     let mut tasks = JoinSet::new();
@@ -132,6 +204,9 @@ where
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         };
+        if admin.is_some_and(|m| !m.ingress.allows_peer(addr.ip())) {
+            continue;
+        }
         let permit = if let Some(limit) = &capacity {
             let Ok(permit) = Arc::clone(limit).try_acquire_owned() else {
                 continue;
@@ -141,13 +216,19 @@ where
             None
         };
         tune_accepted_tcp_stream(&mut tcp);
-        state.tcp_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state
+            .tcp_connections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stream = TrackedTcp {
             count: Arc::clone(&state.tcp_connections),
             tcp,
             _permit: permit,
         };
-        let tls = state.tls_acceptor.read().ok().and_then(|g| g.clone());
+        let tls = admin
+            .map_or(&state.tls_acceptor, |m| &m.tls)
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
         tasks.spawn(serve_connection(
             stream,
             addr,

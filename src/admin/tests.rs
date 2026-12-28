@@ -14,7 +14,9 @@ fn state(otp: &str) -> Arc<RelayState> {
     let path = PathBuf::from("target/admin-tests")
         .join(random_hex::<12>())
         .join("admin.json");
-    state.enable_admin(PASSWORD, otp, 60, path).unwrap();
+    state
+        .enable_admin(PASSWORD, otp, 60, path, Default::default())
+        .unwrap();
     state
 }
 
@@ -224,4 +226,237 @@ async fn forged_proxy_header_never_grants_external_plaintext_access() {
     assert!(!secure(&state, &req));
     req.extensions_mut().insert(NativeTls);
     assert!(secure(&state, &req));
+}
+
+fn dedicated(mode: &str, port: u16, settings: &[(&str, &str)]) -> Arc<RelayState> {
+    let ingress = ingress::Ingress::parse(|key| match key {
+        "KUKU_ADMIN_MODE" => Some(mode.to_owned()),
+        "KUKU_ADMIN_BIND" => Some("127.0.0.1".to_owned()),
+        "KUKU_ADMIN_PORT" => Some(port.to_string()),
+        _ => settings
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.to_string()),
+    })
+    .unwrap();
+    let state = RelayState::new(RelayConfig {
+        access_key: Some(SHARED.into()),
+        ..Default::default()
+    });
+    let path = PathBuf::from("target/admin-tests")
+        .join(random_hex::<12>())
+        .join("admin.json");
+    state.enable_admin(PASSWORD, "", 60, path, ingress).unwrap();
+    state
+}
+
+async fn isolated(
+    mode: &str,
+    settings: &[(&str, &str)],
+) -> (u16, u16, reqwest::Client, Arc<RelayState>) {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin = socket.local_addr().unwrap().port();
+    let state = dedicated(mode, admin, settings);
+    drop(socket);
+    let (relay, client) = serve(state.clone()).await;
+    let public = format!("http://127.0.0.1:{relay}");
+    // 首个中继请求返回后，独立监听必须也已绑定。
+    assert_eq!(
+        client
+            .get(format!("{public}/admin"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .get(format!("{public}/admin/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .get(format!("{public}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    (relay, admin, client, state)
+}
+
+#[tokio::test]
+async fn ssh_is_loopback_only_and_public_ws_still_works() {
+    let (relay, admin, client, _state) = isolated("ssh", &[]).await;
+    let url = format!("http://127.0.0.1:{admin}");
+    assert_eq!(
+        client
+            .get(format!("{url}/admin"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{url}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .get(format!("{url}/admin"))
+            .header("x-forwarded-for", "203.0.113.5")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .get(format!("{url}/admin/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("{url}/admin/api/login"))
+            .bearer_auth(PASSWORD)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let path = format!("/v1/relay/admin-separation?role=host&token={SHARED}");
+    assert_eq!(ws_connect(admin, &path).await.unwrap_err(), 404);
+    let _host = ws_connect(relay, &path).await.unwrap();
+}
+
+#[tokio::test]
+async fn domain_checks_source_and_preserves_relay_client_ip() {
+    let (relay, admin, client, _state) = isolated(
+        "domain",
+        &[
+            ("KUKU_ADMIN_DOMAIN", "admin.example.com"),
+            ("KUKU_RELAY_DOMAIN", "relay.example.com"),
+            ("KUKU_ADMIN_IP_ALLOWLIST", "192.0.2.0/24"),
+        ],
+    )
+    .await;
+    let url = format!("http://127.0.0.1:{admin}/admin");
+    let request = |host: &str, ip: &str| {
+        client
+            .get(&url)
+            .header("host", host)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", ip)
+    };
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 403);
+    assert_eq!(
+        request("admin.example.com", "192.0.2.11")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        request("relay.example.com", "192.0.2.11")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        request("admin.example.com", "203.0.113.5")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let who: Value = client
+        .get(format!("http://127.0.0.1:{relay}/v1/rendezvous/whoami"))
+        .header("host", "relay.example.com")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", "203.0.113.5")
+        .bearer_auth(SHARED)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(who["observed_ip"], "203.0.113.5");
+}
+
+#[tokio::test]
+async fn admin_tls_is_separate_and_rejects_plaintext() {
+    use crate::tests::{TEST_CA_CERT_PEM, TEST_CERT_PEM, TEST_KEY_PEM};
+    let dir = PathBuf::from("target/admin-tests").join(random_hex::<12>());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fullchain.pem"), TEST_CERT_PEM).unwrap();
+    std::fs::write(dir.join("privkey.pem"), TEST_KEY_PEM).unwrap();
+    let (_relay, admin, client, state) = isolated(
+        "ip",
+        &[
+            ("KUKU_ADMIN_IP_ALLOWLIST", "127.0.0.1/32"),
+            ("KUKU_ADMIN_TLS_CERT_DIR", dir.to_str().unwrap()),
+        ],
+    )
+    .await;
+    assert!(!state.is_tls_enabled());
+    assert!(
+        client
+            .get(format!("http://127.0.0.1:{admin}/admin"))
+            .send()
+            .await
+            .is_err()
+    );
+    let https = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .add_root_certificate(reqwest::Certificate::from_pem(TEST_CA_CERT_PEM.as_bytes()).unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(
+        https
+            .get(format!("https://127.0.0.1:{admin}/admin"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn busy_dedicated_port_does_not_fallback_to_shared() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let state = dedicated("ssh", listener.local_addr().unwrap().port(), &[]);
+    let app = build_router(state.clone());
+    let result = timeout(
+        Duration::from_secs(2),
+        serve_dual_mode_listener(listener, state, app, std::future::pending()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
 }

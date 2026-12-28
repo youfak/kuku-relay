@@ -106,7 +106,24 @@ kuku-relay --port 17690
 2. 按本仓库目录结构使用 [docker-compose.yml](docker-compose.yml) 和 [docker-manage.sh](scripts/docker-manage.sh)。自定义单服务文件可通过环境变量 `KUKU_RELAY_COMPOSE_FILE` 指定绝对路径，并为下方原生 `docker compose` 命令添加同一 `-f` 参数。`image:` 需写为 `"${KUKU_RELAY_IMAGE:-ghcr.io/youfak/kuku-relay:latest}"`。需要管理面板时，也要合入对应的环境变量映射；只换镜像地址不会传入新变量。
 3. 在不纳入 Git 的 `.env` 文件中设置 `KUKU_RELAY_KEY`，文件权限建议 `0600`。保留已有强密钥，新装可用 `openssl rand -hex 32` 生成。若仍用示例占位符，需换成真实密钥并同步更新客户端。可选的[原生管理面板](docs/native-admin.md)仅在 `self-hosted` 模式显式设置独立 `KUKU_ADMIN_KEY`（32–256 个可见 ASCII 字符，不以 `krd_` 或 `krb_` 开头）后启用，可选 `KUKU_ADMIN_TOTP_SECRET`。通过 **HTTPS** 访问 `https://relay.example.com/admin`，确保非 root 容器用户能在卷内写入 `/data/admin.json`。若使用反代终结 TLS，明文回源端口仅对可信代理开放。
 
-在项目目录运行以下命令，需要 Bash、Python 3、`flock`、Buildx 和支持 `up --wait` 的 Docker Compose v2：
+**Linux VPS 可选独立管理入口**：默认 `shared` 仍与中继共用端口。若想从中继端口移除 `/admin`，请改用[独立部署步骤](docs/native-admin.md#linux-vps-独立入口)，**跳过下方普通 Compose 命令**。设置 `KUKU_ADMIN_MODE` 三选一：
+
+- `ssh`：仅监听回环地址。在本地执行 `ssh -N -L 127.0.0.1:17691:127.0.0.1:17691 ops@203.0.113.10`，再打开 `http://127.0.0.1:17691/admin`。
+- `domain`：设置 `KUKU_ADMIN_DOMAIN=admin.example.com` 和 `KUKU_ACME_EMAIL`，由 Caddy 自动申请和续签 `https://admin.example.com/admin` 的证书。可再设置**不同的** `KUKU_RELAY_DOMAIN=relay.example.com`，让客户端使用 `wss://relay.example.com`。两个域名均指向 VPS；本机 HTTP 回源保持 `RELAY_TLS_ONLY=false`，无需开启全局代理信任。
+- `ip`：设置 `KUKU_ADMIN_IP_ALLOWLIST`（逗号分隔来源 IP 或 CIDR，禁用 `/0`），用 `KUKU_ADMIN_CERT_HOST_DIR` 指向存放可信 IP SAN 证书和私钥的宿主机绝对目录，访问 `https://203.0.113.10:17691/admin`。
+
+[admin-compose.sh](scripts/admin-compose.sh) 叠加 [docker-compose.admin.yml](docker-compose.admin.yml)，使用 Linux 宿主机网络（Compose ≥ 2.24.4）。先核对端口占用、防火墙和 NAT，尤其是 Caddy 的 80/443 TCP。原有 17690 TCP/UDP 默认不变；新增 WSS 不会加密旧 WS 连接，也不代理 UDP。在 `.env` 固定支持该功能的 `KUKU_RELAY_IMAGE`，安装、升级和回退都使用以下流程：
+
+```bash
+docker compose pull kuku-relay
+bash scripts/admin-compose.sh check
+bash scripts/admin-compose.sh up
+bash scripts/admin-compose.sh status
+```
+
+使用原生 systemd 服务时，将管理配置写入 `/etc/kuku-relay/admin.env`。IP 模式用 `KUKU_ADMIN_TLS_CERT_DIR` 代替 `KUKU_ADMIN_CERT_HOST_DIR`，域名模式需单独配置本机 HTTPS 代理。
+
+**仅普通 Compose 部署（未启用独立入口）**：在项目目录运行以下命令，需要 Bash、Python 3、`flock`、Buildx 和支持 `up --wait` 的 Docker Compose v2：
 
 ```bash
 docker compose config --quiet
@@ -168,7 +185,7 @@ curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/upgr
 curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/upgrade.sh | sudo bash
 ```
 
-**Compose 升级与回滚：** 在原项目目录执行 `bash scripts/docker-manage.sh update` 升级。仅在需要撤回时执行以下命令：
+**普通 Compose 升级与回滚：** [独立管理入口](docs/native-admin.md#linux-vps-独立入口)请使用 `admin-compose.sh`，其余部署在原项目目录执行 `bash scripts/docker-manage.sh update` 升级。仅在需要撤回时执行以下命令：
 
 ```bash
 # 如需回滚：无需访问 GHCR，恢复上一次保留的本地镜像
@@ -198,6 +215,8 @@ curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/inst
 ```
 
 ### 2. Docker / Docker Compose 卸载
+
+若使用独立域名模式，请先[停止管理入口的 Caddy 服务](docs/native-admin.md#验收和回退)。
 
 ```bash
 # Compose：仅停用并移除本服务的容器，保留命名卷

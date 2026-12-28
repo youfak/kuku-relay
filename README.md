@@ -106,7 +106,24 @@ Copy the printed one-line **`Import Code`** (`kuku-relay://v1/...`) and paste it
 2. Use this repository’s [docker-compose.yml](docker-compose.yml) and [docker-manage.sh](scripts/docker-manage.sh) in the same layout. For a custom single-service file export `KUKU_RELAY_COMPOSE_FILE` with its absolute path and add the matching `-f` option to raw `docker compose` commands below. The `image:` field must be `"${KUKU_RELAY_IMAGE:-ghcr.io/youfak/kuku-relay:latest}"`. Copy the optional admin environment mappings too; changing the image alone does not pass new variables into a container.
 3. Set `KUKU_RELAY_KEY` in a private, untracked `.env` (mode `0600`). Keep an existing strong key, or generate one with `openssl rand -hex 32`. Replace any sample key and update clients if it changes. For optional [native administration](docs/native-admin.md), use `self-hosted`, an independent `KUKU_ADMIN_KEY` (32–256 visible ASCII characters, excluding the `krd_` and `krb_` prefixes), optional `KUKU_ADMIN_TOTP_SECRET` and **HTTPS** at `https://relay.example.com/admin`. Persist `/data/admin.json` on a volume writable by the non-root container user. Keep a TLS-terminating proxy’s HTTP backend private.
 
-From the project directory (Bash, Python 3, `flock`, Buildx and Docker Compose v2 supporting `up --wait`):
+**Separate admin port on a Linux VPS (optional).** The default `shared` mode keeps the console on the relay listener. To remove `/admin` from that listener, use the [dedicated deployment guide](docs/native-admin.md#linux-vps-独立入口) **instead of the base Compose commands below**. Set `KUKU_ADMIN_MODE` to one of:
+
+- `ssh`: loopback only. Run `ssh -N -L 127.0.0.1:17691:127.0.0.1:17691 ops@203.0.113.10` locally, then open `http://127.0.0.1:17691/admin`.
+- `domain`: set `KUKU_ADMIN_DOMAIN=admin.example.com` and `KUKU_ACME_EMAIL`. Caddy manages HTTPS for `https://admin.example.com/admin`. Optionally add a **different** `KUKU_RELAY_DOMAIN=relay.example.com` for `wss://relay.example.com`. Point both names at the VPS. Keep `RELAY_TLS_ONLY=false` for local HTTP upstreams; no global proxy trust is needed.
+- `ip`: set `KUKU_ADMIN_IP_ALLOWLIST` to the permitted client IPs/CIDRs (comma-separated, no `/0`). Set `KUKU_ADMIN_CERT_HOST_DIR` to the absolute directory containing a trusted IP SAN certificate and key. Open `https://203.0.113.10:17691/admin`.
+
+[admin-compose.sh](scripts/admin-compose.sh) applies [docker-compose.admin.yml](docker-compose.admin.yml) using Linux host networking (Compose ≥ 2.24.4). Check port conflicts, firewall and NAT first, especially TCP 80/443 for Caddy. The default 17690/TCP and UDP stay in place; adding WSS does not encrypt existing WS connections or proxy UDP. Pin a supported `KUKU_RELAY_IMAGE` in `.env` and use this sequence for installation, upgrades and rollback:
+
+```bash
+docker compose pull kuku-relay
+bash scripts/admin-compose.sh check
+bash scripts/admin-compose.sh up
+bash scripts/admin-compose.sh status
+```
+
+For native systemd installs, put the admin settings in `/etc/kuku-relay/admin.env`. Use `KUKU_ADMIN_TLS_CERT_DIR` instead of `KUKU_ADMIN_CERT_HOST_DIR` in IP mode; configure a local HTTPS proxy separately in domain mode.
+
+**Base Compose only (no dedicated admin port).** From the project directory (Bash, Python 3, `flock`, Buildx and Docker Compose v2 supporting `up --wait`):
 
 ```bash
 docker compose config --quiet
@@ -168,7 +185,7 @@ curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/upgr
 curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/upgrade.sh | sudo bash
 ```
 
-**Compose upgrades and rollback:** run `bash scripts/docker-manage.sh update` in the original project directory. To revert a deployment only:
+**Base Compose upgrades and rollback:** for a [dedicated admin port](docs/native-admin.md#linux-vps-独立入口), use `admin-compose.sh` instead. Otherwise run `bash scripts/docker-manage.sh update` in the original project directory. To revert a deployment only:
 
 ```bash
 # Only if reverting: restore the previously retained local image without GHCR access
@@ -199,6 +216,8 @@ curl -fsSL https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts/inst
 ```
 
 ### 2. Docker / Docker Compose Uninstall
+
+If using the dedicated domain mode, [stop the admin Caddy service](docs/native-admin.md#验收和回退) first.
 
 ```bash
 # Compose: stop and remove only the relay container; keep the named volume

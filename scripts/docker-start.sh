@@ -296,6 +296,7 @@ else
   fi
 fi
 
+[[ "${KUKU_ADMIN_MODE:-shared}" == shared ]] || die "Dedicated admin modes require scripts/admin-compose.sh."
 if [[ -n "${KUKU_ADMIN_KEY:-}${KUKU_ADMIN_TOTP_SECRET:-}" ]]; then
   [[ "$TARGET_MODE" == self-hosted ]] || die "Admin requires self-hosted mode."
   validate_admin_key() {

@@ -36,7 +36,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test Docker upgrade and rollback offline
-        run: timeout 55s bash scripts/test-docker-ops.sh
+        run: |
+          timeout 55s bash scripts/test-docker-ops.sh
+          timeout 55s python3 scripts/test-admin-compose.py
       - name: Test the native relay before publishing
         run: |
           cargo test --locked --no-run

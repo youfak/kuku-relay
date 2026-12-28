@@ -1,0 +1,29 @@
+{
+	admin off
+	email {$KUKU_ACME_EMAIL}
+}
+
+# 不信任客户端提供的代理头。两个站点共用此规则，不共用路由。
+(origin) {
+	header_up Host {args[0]}
+	header_up X-Forwarded-Host {args[0]}
+	header_up X-Forwarded-For {remote_host}
+	header_up X-Forwarded-Proto https
+	header_up -Forwarded
+	header_up -X-Real-IP
+}
+
+https://{$KUKU_ADMIN_DOMAIN} {
+	@admin path /admin /admin/*
+	handle @admin {
+		reverse_proxy 127.0.0.1:{$KUKU_ADMIN_PORT:17691} {
+			import origin {$KUKU_ADMIN_DOMAIN}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+# 仅显式配置独立中继域名才挂载片段。空通配符不引入额外站点。
+import relay/*.caddy

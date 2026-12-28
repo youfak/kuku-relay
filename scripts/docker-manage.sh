@@ -58,6 +58,8 @@ try:
             sys.exit("ERROR: Set a non-placeholder KUKU_RELAY_KEY.")
         if key.strip() == (env.get("KUKU_ADMIN_KEY") or "").strip():
             sys.exit("ERROR: Use distinct admin and relay keys.")
+    if (env.get("KUKU_ADMIN_MODE") or "shared") != "shared":
+        sys.exit("ERROR: Dedicated admin mode requires scripts/admin-compose.sh; use its check/up/status commands.")
     admin = env.get("KUKU_ADMIN_KEY") or ""
     otp = (env.get("KUKU_ADMIN_TOTP_SECRET") or "").rstrip("=")
     if admin or env.get("KUKU_ADMIN_TOTP_SECRET"):

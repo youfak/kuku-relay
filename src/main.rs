@@ -573,7 +573,11 @@ async fn main() {
                --max-sessions <N>       Optional concurrent session ceiling (0 = unlimited, default: 0)\n  \
                --max-connections <N>    Maximum live TCP sockets including upgraded WS (default: 0 = unlimited)\n  \
                --shutdown-grace <SECS>  Wait for active sessions on shutdown (0..600, default: 8)\n  \
-               --tls-only               Require TLS on every TCP connection, including probes\n  \
+               --tls-only               Require TLS on relay TCP connections, including probes\n  \
+               KUKU_ADMIN_MODE           shared (default), domain, ip, or ssh; dedicated port defaults to 17691\n  \
+               KUKU_ADMIN_BIND / KUKU_ADMIN_PORT  Dedicated admin address and port\n  \
+               KUKU_ADMIN_IP_ALLOWLIST   Comma-separated IP/CIDR list (required in ip mode)\n  \
+               KUKU_ADMIN_TLS_CERT_DIR   Separate PEM certificate directory for ip mode\n  \
                --max-session-kbps <K>   Optional per-session bandwidth cap in kbps (0 = unlimited; or RELAY_MAX_SESSION_KBPS)\n  \
                --max-bandwidth-mbps <M> Optional bandwidth hint in Mbps (derives session cap if --max-session-kbps unset; or RELAY_MAX_BANDWIDTH_MBPS)\n  \
                --tls-cert-dir <DIR>     Optional TLS certificate directory for single-port WSS + HTTPS mode with 30s auto hot-reload (or RELAY_TLS_CERT_DIR)\n  \

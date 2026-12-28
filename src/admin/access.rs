@@ -79,9 +79,25 @@ impl Manager {
 // 先于 HTTP 隧道复用、WebSocket 升级及正文解析验证，防止旧会话绕过撤销。
 pub(crate) async fn guard(
     State(state): State<Arc<RelayState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
+    let manager = state.admin.get().unwrap();
+    // 专用 WSS 仅信任指定域名的回环代理，不放宽公网 WS 的代理信任范围。
+    let forwarded = manager.ingress.relay_proxy_ip(&req);
+    if let Some(ip) = forwarded {
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip, 0)));
+        for name in [
+            "forwarded",
+            "x-forwarded-for",
+            "x-real-ip",
+            "x-forwarded-proto",
+            "x-forwarded-host",
+        ] {
+            req.headers_mut().remove(name);
+        }
+    }
     let path = req.uri().path();
     if req.method() == axum::http::Method::OPTIONS
         || !path.starts_with("/v1/")
@@ -92,7 +108,6 @@ pub(crate) async fn guard(
     {
         return next.run(req).await;
     }
-    let manager = state.admin.get().unwrap();
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -110,7 +125,7 @@ pub(crate) async fn guard(
     } else {
         let grant = manager.policy.read().ok().and_then(|p| p.verify(token));
         if let Some(grant) = grant {
-            if !secure(&state, &req)
+            if (forwarded.is_none() && !secure(&state, &req))
                 || path.starts_with("/v1/stream/")
                 || path == "/v1/diag/speedtest"
             {
