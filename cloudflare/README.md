@@ -96,6 +96,10 @@ npm run import-code -- https://kuku-relay.example.workers.dev
 
 ## 部署后诊断
 
+配套原生客户端可将最多 5 个不同的 WSS 节点加入自建节点池。各 Worker 独立登记和转发，无需跨账号共享目录或密钥。两端应至少配置一个共同节点；开启仅设备密钥时，每台设备在每个目标节点分别领取凭据。
+
+定向查询复用 `/v1/self-hosted/punch`，无需另设测速接口。返回的 `host_rtt_ms` 来自最近一次有效的被控端心跳或登记，`relay_load_percent` 是信令槽位占用率，不是 CPU、带宽或账户额度。客户端结合本地请求延迟和历史稳定性选路。旧客户端可以忽略新增字段。
+
 - `GET /healthz` 只检查入口和密钥配置，不调用 Durable Objects。`npm run deploy` 从仓库的 `VERSION` 和 CI 提交号注入 `version`、`revision`（前 12 位），缺少信息时显示 `unknown`。二者与协议版本 `protocol_version` 无关。
 - `GET /v1/diag/ready` 需要认证，建议用 `X-Kuku-Relay-Key` 请求头。它并行读取独立测试房间和实际目录的保留键，分别返回 `rooms`、`directory` 的 `ok`、`timeout` 或 `error`。两项正常返回 200，任一失败或超过 1.5 秒返回 503。探针单独限流，同一实例可复用结果 5 秒。它不验证设备配对或端到端传输。
 

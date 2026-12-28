@@ -4111,6 +4111,13 @@ async fn api_self_hosted_punch(
         }
     }
     peer.wan_addrs = host_addrs.clone();
+    let load = state.active_sessions.load(Ordering::Relaxed)
+        .saturating_mul(100)
+        .checked_div(state.max_sessions);
+    response_ext.set_pool_hints(
+        load,
+        peer.ext.get("relay_rtt_ms").and_then(serde_json::Value::as_u64),
+    );
 
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -7249,6 +7256,7 @@ mod tests {
         let secret = "kuku_selfhosted_p2p_key";
         let state = RelayState::new(RelayConfig {
             access_key: Some(secret.into()),
+            max_sessions: 10,
             ..RelayConfig::default()
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7325,7 +7333,7 @@ mod tests {
                 wan_addrs: vec!["udp://198.51.100.10:41200".into()],
                 requires_pin: true,
                 targets: vec![],
-                ext: RelayExtBag::default(),
+                ext: serde_json::from_value(serde_json::json!({"relay_rtt_ms": 42})).unwrap(),
             },
         };
         host_sig_ws
@@ -7399,6 +7407,8 @@ mod tests {
         let punch_resp: SelfHostedPunchResponse = serde_json::from_str(&punch_body).unwrap();
         assert!(punch_resp.ok);
         assert!(punch_resp.punched);
+        assert_eq!(punch_resp.ext.get("relay_load_percent"), Some(&serde_json::json!(0)));
+        assert_eq!(punch_resp.ext.get("host_rtt_ms"), Some(&serde_json::json!(42)));
         assert_eq!(punch_resp.host_addrs[0], "udp://198.51.100.10:41201");
         let peer_info = punch_resp.peer.unwrap();
         assert_eq!(peer_info.device_id, "host-dev-p2p-1");

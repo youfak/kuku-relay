@@ -48,6 +48,7 @@ The [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) and 
 
 ### Stability and security (native builds from this fork)
 
+- Private pool discovery can include the host-reported `host_rtt_ms`. When `--max-sessions` is set, `relay_load_percent` reports active session occupancy. These are routing hints, not identity or authentication signals.
 - On Ctrl+C or SIGTERM the relay stops admitting new primary sessions and waits up to 8 seconds for active sessions by default. Allow more time than this in the service manager. The session cap counts paired sessions, not waiting sockets; set a separate TCP cap with room for signal channels, media, polls and probes.
 - Enable `--tls-only` only after installing a certificate and switching health checks to HTTPS. It also rejects plaintext from a local reverse proxy. It does not change UDP behavior.
 - If a requested HTTP replay range has been evicted before acknowledgement, a new download returns `410 replay_window_expired` instead of skipping data. Rebuild the session rather than retrying the same ACK. An already-started stream terminates with an error.

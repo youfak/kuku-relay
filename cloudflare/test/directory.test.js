@@ -108,8 +108,11 @@ test('signal 注册和心跳只更新本连接的地址，休眠后定向查询�
     assert.deepEqual((await lookup(mf, '123456789')).targets, registration.targets);
     await hibernate(mf, 'Directory', 'private');
     const targets = [{ kind: 'desktop', fps_cap: 144 }];
-    const ack = await exchange(ws, 'heartbeat', { device_id: 'desktop', targets });
+    const ack = await exchange(ws, 'heartbeat', { device_id: 'desktop', targets, relay_rtt_ms: 42, relay_load_percent: 100 });
     assert.equal(ack.type, 'heartbeat_ack');
+    const metrics = await (await post(mf, 'punch', {target: '123456789'})).json();
+    assert.equal(metrics.host_rtt_ms, 42);
+    assert.equal(metrics.relay_load_percent, 2);
     const peer = await lookup(mf, 'desk:1');
     assert.equal(peer.public_key_hex, registration.public_key_hex);
     assert.equal(peer.requires_pin, true);

@@ -16,6 +16,7 @@ const normalize = (value) => value.replace(/[\s-]/gu, '');
 const text = (value) => typeof value === 'string' ? value.trim() : '';
 const validId = (value) => !!value && bytes(value) <= 128 && !/\p{C}/u.test(value);
 const list = (items = [], max = 64) => Array.isArray(items) && items.length <= max;
+const boundedRtt = ms => Number.isInteger(ms) && ms >= 1 && ms <= 60_000 ? ms : undefined;
 
 // 与客户端 preflight.rs 的 from_wire_str 和 cloud.rs 的解码范围一致。
 const NAT_KINDS = new Set([
@@ -106,6 +107,7 @@ async function summarize(data) {
     lan_addrs: sanitizeAddresses(data.lan_addrs, 32),
     wan_addrs: sanitizeAddresses(data.wan_addrs, 28),
     last_seen_ms: Date.now(),
+    relay_rtt_ms: boundedRtt(data.relay_rtt_ms),
   };
 }
 
@@ -165,6 +167,7 @@ function save(ws, state) {
 
 function inheritRegistration(peer, previous) {
   if (!previous) return;
+  peer.relay_rtt_ms ??= previous.relay_rtt_ms;
   peer.room_id ??= previous.room_id;
   peer.public_key_hex ??= previous.public_key_hex;
   // 对齐 Rust：兼容仅上报 TCP 的旧客户端，保留近期登记的 UDP、QUIC 等候选。
@@ -293,7 +296,8 @@ export class Directory extends DurableObject {
     if (!announce && record && !found) kv.delete(id);
     // 休眠后仍以附件为准。精确命中后只需找到对应连接，其他设备无需参与别名匹配。
     const signals = new Map();
-    for (const ws of this.ctx.getWebSockets()) {
+    const sockets = this.ctx.getWebSockets();
+    for (const ws of sockets) {
       if (ws.readyState !== WebSocket.OPEN) continue;
       const state = snapshot(ws);
       const live = active(state.peer, now);
@@ -326,6 +330,11 @@ export class Directory extends DurableObject {
       found = lookupAlias(peers, target);
     }
     const answer = { ok: true, punched: false, observed_ip, host_addrs: found?.wan_addrs ?? [], peer: found };
+    // 复用已获取的信令连接数，不另查房间，也不把信令占用率当作 CPU 负载。
+    if (found) {
+      answer.relay_load_percent = Math.min(100, Math.round(100 * sockets.length / CAPACITY));
+      answer.host_rtt_ms = boundedRtt(found.relay_rtt_ms);
+    }
     const signal = signals.get(found?.device_id);
     if (signal && this.#pending.size < MAX_PENDING) {
       const addrs = sanitizeAddresses(body.controller_addrs, 12);
@@ -394,6 +403,7 @@ export class Directory extends DurableObject {
       if (!validLists(payload)) return fail('bad_envelope', 'invalid heartbeat');
       // 即使目录已超过 TTL，也只允许用本连接的注册快照恢复。
       peer.last_seen_ms = Date.now();
+      peer.relay_rtt_ms = boundedRtt(payload.relay_rtt_ms) ?? peer.relay_rtt_ms;
       peer.targets = payload.targets ?? peer.targets;
       // 客户端探测未完成时可能传空列表，不覆盖上次的可用候选。
       const lan = sanitizeAddresses(payload.lan_addrs, 32);
