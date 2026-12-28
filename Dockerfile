@@ -44,9 +44,7 @@ ENV RELAY_HOST=0.0.0.0 \
     KUKU_RELAY_PUBKEY= \
     KUKU_CLOUD_URL= \
     RELAY_STATE_FILE= \
-    RELAY_TLS_CERT_DIR= \
-    RELAY_TLS_CERT= \
-    RELAY_TLS_KEY=
+    RELAY_TLS_CERT_DIR=
 
 EXPOSE 17690/tcp 17690/udp
 # 仅探测容器内的匿名回环地址；TLS-only 节点的域名证书通常不含 127.0.0.1。
