@@ -11,7 +11,11 @@ fn pool_rtt_hints_clamp_slow_samples_without_treating_them_as_missing() {
         hints.set_pool_hints(None, Some(rtt));
         assert_eq!(hints.get("host_rtt_ms"), Some(&serde_json::json!(30_000)));
     }
+    hints.set_pool_hints(Some(25), None);
+    assert_eq!(hints.get("relay_load_kind"), Some(&serde_json::json!("session_slots")));
+    assert_eq!(hints.get("relay_load_percent"), Some(&serde_json::json!(25)));
     hints.set_pool_hints(None, Some(0));
+    assert!(hints.get("relay_load_percent").is_none());
     assert!(hints.get("host_rtt_ms").is_none());
 }
 

@@ -11,7 +11,7 @@ export function relayKeyBytes(value) {
 export function adminKeyBytes(env) {
   const admin = env.KUKU_ADMIN_KEY;
   if (typeof admin !== 'string' || !/^[!-~]{32,256}$/.test(admin) ||
-      admin.startsWith('krd_') || admin === env.KUKU_RELAY_KEY?.trim()) return null;
+      /^kr[db]_/.test(admin) || admin === env.KUKU_RELAY_KEY?.trim()) return null;
   return new TextEncoder().encode(admin);
 }
 

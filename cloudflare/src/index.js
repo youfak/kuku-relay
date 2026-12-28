@@ -21,7 +21,7 @@ async function authorized(request, url, key, env) {
     (/^[Bb]earer /.test(auth) ? auth.slice(7) : request.headers.get('x-kuku-relay-key'))?.trim();
   if (!token || token.length > 256) return false;
   const [a, b] = await Promise.all([digest(key), digest(encode(token))]);
-  return relayAuthorized(env, token, b, crypto.subtle.timingSafeEqual(a, b));
+  return relayAuthorized(env, token, b, crypto.subtle.timingSafeEqual(a, b), request, url);
 }
 
 async function route(request, env, ctx) {
@@ -82,6 +82,10 @@ async function route(request, env, ctx) {
 
   // 只向 DO 转交路由参数；不传播原始 URL、密钥或客户端伪造的内部头。
   const headers = new Headers({ 'x-observed-ip': ip });
+  if (valid.id) {
+    headers.set('x-device-id', valid.id);
+    headers.set('x-device-rev', String(valid.rev));
+  }
   if (!http && request.method === 'GET') {
     if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
       return failure(426, 'WebSocket upgrade required');

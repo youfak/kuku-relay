@@ -123,6 +123,7 @@ test('signal 注册和心跳只更新本连接的地址，休眠后定向查询�
     const metrics = await (await post(mf, 'punch', {target: '123456789'})).json();
     assert.equal(metrics.host_rtt_ms, 42);
     assert.equal(metrics.relay_load_percent, 2);
+    assert.equal(metrics.relay_load_kind, 'signal_slots');
     const peer = await lookup(mf, 'desk:1');
     assert.equal(peer.public_key_hex, registration.public_key_hex);
     assert.equal(peer.requires_pin, true);

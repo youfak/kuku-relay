@@ -36,12 +36,17 @@ const styles = `
   ul { padding: 0; max-height: 370px; overflow-y: auto }
   li { padding: 10px 3px; border-top: 1px solid #e0ebec }
   #issued { background: #e6f7f2; padding: 14px; border-radius: 12px }
+  #grant, #deviceEdit { padding: 14px; border-radius: 12px; background: #f3f7f7 }
+  .fields { display: grid; align-items: end; gap: 12px; grid-template-columns: repeat(auto-fit,minmax(min(100%,175px),1fr)) }
+  .fields label { display: grid; gap: 4px; min-width: 0 }
+  #devices li .fill { flex-basis: min(100%,340px) }
+  #devices li small { white-space: pre-line }
   #token { font-family: ui-monospace,monospace }
   #tests { white-space: pre-line }
   #build { text-align: center }
 `;
 
-const markup = `
+const markup = totpRequired => `
 <main>
   <header>
     <svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32" fill="none">
@@ -60,9 +65,10 @@ const markup = `
     <form id="auth" class="stack" autocomplete="off">
       <label for="secret">管理员密钥 · KUKU_ADMIN_KEY</label>
       <input id="secret" required type="password" maxlength="256" spellcheck="false" autocomplete="off" autocapitalize="none">
+      ${totpRequired ? '<label for="otp">动态验证码（6 位）</label><input id="otp" type="text" inputmode="numeric" pattern="[0-9]{6}" required maxlength="6" autocomplete="one-time-code">' : ''}
       <button class="primary" id="enter">登录</button>
     </form>
-    <small>请使用独立的管理员密钥，而非中继访问密钥。密钥只在本页内存中使用，退出或刷新后需重新登录。</small>
+    <small>请使用独立的管理员密钥。登录后仅使用短期会话，过期、退出或刷新后需重新登录。</small>
   </section>
   <div id="dashboard" class="stack" hidden>
     <div class="row">
@@ -102,10 +108,17 @@ const markup = `
       <div class="row">
         <h2 class="fill">设备授权</h2><p id="policy"></p><button id="mode"></button>
       </div>
-      <p>为每台设备单独签发密钥。仅设备密钥模式下只允许白名单内的有效密钥。封禁、撤销和模式切换只影响后续请求，不会立即断开已建立的 WebSocket。</p>
-      <form id="grant" class="row" autocomplete="off">
-        <label for="label">设备名称</label>
-        <input class="fill" id="label" required maxlength="32" placeholder="例如：书房台式机">
+      <p>每台设备使用独立密钥。封禁或撤销将拒绝新请求，并立即通知已有连接断开；实际断开可能有延迟。若共享密钥仍开启，持有者仍可使用共享密钥。</p>
+      <form id="grant" class="stack" autocomplete="off">
+        <div class="fields">
+          <label>设备名称<input id="label" required maxlength="32" placeholder="例如：书房台式机"></label>
+          <label>有效期（秒）<input id="ttlSeconds" type="number" min="0" max="31536000" step="1" value="0" required></label>
+          <label>并发连接上限<input id="maxConnections" type="number" min="0" max="128" step="1" value="0" required></label>
+          <label>速率上限（kbps）<input id="rateKbps" type="number" min="0" max="1000000" step="1" value="0" required></label>
+        </div>
+        <small>有效期为 0 表示长期，最长 365 天。并发为 0 使用系统上限 128，信令和子通道分别计数。限速为 0 不限，非零时收发共享额度；超限可能断开连接。</small>
+        <label>绑定 Ed25519 公钥（可选）<input id="publicKeyHex" maxlength="64" pattern="[0-9a-fA-F]{64}" placeholder="普通客户端请留空" spellcheck="false" autocapitalize="none"></label>
+        <small>仅支持请求签名的客户端才能使用绑定密钥。普通客户端请留空；只填 64 位十六进制公钥，切勿填写私钥。</small>
         <button class="primary" id="issue">签发密钥</button>
       </form>
       <div id="issued" class="stack" hidden>
@@ -114,6 +127,18 @@ const markup = `
         <div class="row"><button id="copy">复制密钥</button><button id="clear">已保存，清除</button></div>
         <small role="status" id="copied"></small>
       </div>
+      <form id="deviceEdit" class="stack" hidden autocomplete="off">
+        <h3 id="deviceTitle"></h3>
+        <div class="fields" id="limitsFields">
+          <label>并发上限（0 使用系统上限 128）<input id="editConnections" type="number" min="0" max="128" step="1" required></label>
+          <label>速率上限（kbps，0 不限制）<input id="editRate" type="number" min="0" max="1000000" step="1" required></label>
+        </div>
+        <div class="stack" id="rotateFields">
+          <label>旧密钥过渡期（秒）<input id="graceSeconds" type="number" min="0" max="86400" step="1" required></label>
+          <small>最长 24 小时。请在过渡期结束前更新客户端。设为 0 会立即停用旧密钥；再次轮换前请确认上次已迁移完成。</small>
+        </div>
+        <div class="row"><button class="primary" id="applyDevice">保存</button><button type="button" id="cancelDevice">取消</button></div>
+      </form>
       <ul id="devices" aria-label="已签发设备密钥"></ul>
     </section>
     <div class="grid">
@@ -133,11 +158,12 @@ const text = (id, value) => { $(id).textContent = value; };
 const date = ms => new Date(ms).toLocaleString('zh-CN', { hour12: false });
 const actions = new Map([
   ['login', '登录管理'], ['issue', '签发密钥'], ['revoke', '撤销密钥'],
+  ['limits', '调整限额'], ['rotate', '轮换密钥'],
   ['block', '封禁密钥'], ['unblock', '解封密钥'], ['mode', '切换模式'], ['login_failed', '登录失败'],
   ['device_only', '仅允许设备密钥'], ['shared_enabled', '允许共享密钥'],
   ['logout', '退出管理'], ['probe', '连接测试'], ['ready', '就绪检查']
 ]);
-let session, timer;
+let session, timer, expiryTimer;
 let lastActive = Date.now();
 text('host', location.host);
 
@@ -145,10 +171,16 @@ function clearToken() {
   $('token').value = '';
   $('issued').hidden = true;
   text('copied', '');
+  if (!session) {
+    closeDeviceEdit();
+    resetGrant();
+  }
 }
 
 function exit(reason = '') {
   clearTimeout(timer);
+  clearTimeout(expiryTimer);
+  if ($('otp')) $('otp').value = '';
   session?.abort.abort();
   session = null;
   for (const el of document.querySelectorAll('#dashboard [id]')) {
@@ -163,10 +195,10 @@ function exit(reason = '') {
   text('notice', reason);
 }
 
-async function api(s, name, data) {
+async function api(s, name, data, password) {
   const options = {
     mode: 'same-origin', redirect: 'error', cache: 'no-store', credentials: 'omit',
-    headers: { Authorization: 'Bearer ' + s.key },
+    headers: { Authorization: name === 'login' ? 'Bearer ' + password : 'Session ' + s.token },
     signal: AbortSignal.any([s.abort.signal, AbortSignal.timeout(12000)])
   };
   if (data) {
@@ -204,7 +236,7 @@ function controls(s) {
     if (!['copy','clear'].includes(button.id)) button.disabled = s.busy;
   }
   $('enter').disabled = s.busy;
-  $('issue').disabled = s.busy || !$('issued').hidden;
+  $('issue').disabled = s.busy || !$('issued').hidden || !!s.deviceEdit;
   $('mode').disabled = s.busy || (!s.deviceOnly && !s.active);
 }
 
@@ -221,7 +253,7 @@ async function run(task) {
   } catch (error) {
     if (session !== s) return;
     const status = error.status;
-    const message = status === 401 || status === 403 ? '认证失败，请核对独立的管理员密钥。'
+    const message = status === 401 || status === 403 ? '认证失败或会话过期，请核对管理员密钥和动态验证码。'
       : status === 429 ? '请求过于频繁，请稍后再试。'
       : status === 503 ? '管理服务未就绪，请检查密钥配置与服务状态。'
       : status === 409 || status === 400 ? '操作被拒绝，请检查名称、可用密钥或刷新后再试。'
@@ -246,6 +278,66 @@ function bytes(n) {
   return n.toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + ' ' + units[i];
 }
 
+function resetGrant() {
+  $('label').value = $('publicKeyHex').value = '';
+  $('ttlSeconds').value = $('maxConnections').value = $('rateKbps').value = '0';
+}
+
+function closeDeviceEdit() {
+  if (session) session.deviceEdit = null;
+  $('deviceEdit').hidden = true;
+  text('deviceTitle', '');
+  $('editConnections').value = $('editRate').value = $('graceSeconds').value = '';
+}
+
+function editDevice(device, command) {
+  if (!session || session.busy) return;
+  if (!$('issued').hidden) {
+    text('notice', '请先保存并清除上一次签发的密钥。');
+    return;
+  }
+  const rotate = command === 'rotate';
+  session.deviceEdit = { command, id: device.id };
+  text('deviceTitle', actions.get(command) + ' · ' + device.label + '（' + device.id + '）');
+  text('applyDevice', rotate ? '生成新密钥' : '保存限额');
+  $('limitsFields').hidden = $('editConnections').disabled = $('editRate').disabled = rotate;
+  $('rotateFields').hidden = $('graceSeconds').disabled = !rotate;
+  $('editConnections').value = String(device.maxConnections ?? 0);
+  $('editRate').value = String(device.rateKbps ?? 0);
+  $('graceSeconds').value = '300';
+  $('deviceEdit').hidden = false;
+  controls(session);
+  $(rotate ? 'graceSeconds' : 'editConnections').focus?.();
+}
+
+function numberField(id, max) {
+  const raw = $(id).value.trim();
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > max) throw Object.assign(new Error(), { status: 400 });
+  return n;
+}
+
+function showDeviceToken(data) {
+  if (typeof data.token !== 'string' || !data.token) throw new Error();
+  $('token').value = data.token;
+  $('issued').hidden = false;
+  $('token').focus?.();
+}
+
+function deviceDescription(d, now) {
+  const expired = d.expiresAt > 0 && d.expiresAt <= now;
+  const status = [d.blocked ? '已封禁' : '', expired ? '已过期' : ''].filter(Boolean).join(' · ') || '有效';
+  const details = [
+    status + ' · ' + d.id + ' · 签发于 ' + date(d.createdAt),
+    d.expiresAt > 0 ? '到期 ' + date(d.expiresAt) : '长期有效',
+    '并发 ' + (d.maxConnections || '默认 128') + ' · 速率 ' + (d.rateKbps ? d.rateKbps + ' kbps' : '不限'),
+  ];
+  if (d.graceUntil > now && !expired) details.push('旧密钥过渡至 ' + date(d.graceUntil));
+  if (d.publicKeyHex) details.push('已绑定公钥 ' + d.publicKeyHex.slice(0, 8) + '…' + d.publicKeyHex.slice(-8));
+  const commands = expired ? [] : ['limits', ...(d.blocked ? ['unblock'] : ['rotate', 'block'])];
+  return [d.label, details.join('\\n'), [...commands, 'revoke']];
+}
+
 function list(id, items, describe) {
   const ul = $(id);
   ul.replaceChildren();
@@ -265,9 +357,15 @@ function list(id, items, describe) {
       button.textContent = actions.get(command);
       if (command === 'revoke') button.className = 'danger';
       button.onclick = () => {
+        if (command === 'limits' || command === 'rotate') return editDevice(item, command);
         if (command !== 'unblock' && !confirm(actions.get(command) + '：' + item.label +
-          '（' + item.id + '）？仅影响后续请求。' + (command === 'revoke' ? '此操作不可恢复。' : ''))) return;
-        run(async s => { await api(s, command, { id: item.id }); await refresh(s); });
+          '（' + item.id + '）？将立即通知现有连接断开，实际断开可能有延迟。' +
+          (command === 'revoke' ? '此操作不可恢复。' : ''))) return;
+        return run(async s => {
+          const result = await api(s, command, { id: item.id });
+          await refresh(s);
+          if (session === s && result.pending) text('notice', '策略已生效，部分连接的断开通知正在重试。');
+        });
       };
       row.append(button);
     }
@@ -296,7 +394,12 @@ async function refresh(s) {
   const data = await api(s, 'status');
   if (s !== session) return;
   const { devices, online, traffic, audit } = data;
-  s.active = devices.filter(d => !d.blocked).length;
+  const active = devices.filter(d => !d.blocked && (!d.expiresAt || d.expiresAt > data.now));
+  s.active = active.length;
+  if (s.deviceEdit && !devices.some(d => d.id === s.deviceEdit.id &&
+      (!d.expiresAt || d.expiresAt > data.now) && (!d.blocked || s.deviceEdit.command !== 'rotate'))) {
+    closeDeviceEdit();
+  }
   s.deviceOnly = data.deviceOnly;
   text('count', online.length);
   text('grants', '可用密钥 ' + s.active + ' / ' + devices.length);
@@ -310,8 +413,7 @@ async function refresh(s) {
   text('policy', s.deviceOnly ? '仅设备密钥' : '允许共享密钥' +
     (s.active ? '' : ' · 至少启用一枚设备密钥才能关闭共享'));
   text('mode', s.deviceOnly ? '恢复共享密钥' : '关闭共享密钥');
-  list('devices', devices, d => [d.label, (d.blocked ? '已封禁' : '有效') +
-    ' · ' + d.id + ' · ' + date(d.createdAt), [d.blocked ? 'unblock' : 'block', 'revoke']]);
+  list('devices', devices, d => deviceDescription(d, data.now));
   list('online', online, d => [d.id, '最近上报 ' + date(d.at)]);
   list('audit', audit, d => [(actions.get(d.action) || d.action) +
     (d.id ? ' · ' + d.id : ''), date(d.at)]);
@@ -320,11 +422,21 @@ async function refresh(s) {
 $('auth').onsubmit = event => {
   event.preventDefault();
   const key = $('secret').value.trim();
+  const otp = $('otp')?.value.trim();
   $('secret').value = '';
+  if ($('otp')) $('otp').value = '';
   if (!key || session) return;
-  session = { key, abort: new AbortController() };
+  session = { abort: new AbortController() };
   return run(async s => {
-    await api(s, 'login', {});
+    const grant = await api(s, 'login', otp ? { otp } : {}, key);
+    if (s !== session) return;
+    const timeout = grant.expiresAt - grant.now;
+    if (!/^[a-f0-9]{64}$/.test(grant.session) || !Number.isFinite(timeout) ||
+        timeout <= 0 || timeout > 3600000) throw new Error();
+    s.token = grant.session;
+    expiryTimer = setTimeout(() => {
+      if (session === s) exit('会话已到期，请重新登录。');
+    }, timeout);
     await refresh(s);
     if (s !== session) return;
     $('login').hidden = true;
@@ -336,14 +448,41 @@ $('auth').onsubmit = event => {
 $('grant').onsubmit = event => {
   event.preventDefault();
   const label = $('label').value.trim();
-  if (!label || !$('issued').hidden) return;
+  if (!label || !$('issued').hidden || session?.deviceEdit) return;
+  const publicKeyHex = $('publicKeyHex').value.trim().toLowerCase();
+  if (publicKeyHex && !/^[0-9a-f]{64}$/.test(publicKeyHex)) {
+    text('notice', '请填写 64 位十六进制 Ed25519 公钥，普通客户端请留空。');
+    return;
+  }
   return run(async s => {
-    const data = await api(s, 'issue', { label });
+    const data = await api(s, 'issue', {
+      label, ttlSeconds: numberField('ttlSeconds', 31536000),
+      maxConnections: numberField('maxConnections', 128), rateKbps: numberField('rateKbps', 1000000),
+      ...(publicKeyHex ? { publicKeyHex } : {}),
+    });
     if (s !== session) return;
-    $('label').value = '';
-    $('token').value = data.token;
-    $('issued').hidden = false;
+    resetGrant();
+    showDeviceToken(data);
     await refresh(s);
+  });
+};
+$('cancelDevice').onclick = () => { closeDeviceEdit(); if (session) controls(session); };
+$('deviceEdit').onsubmit = event => {
+  event.preventDefault();
+  if (!session?.deviceEdit || !$('issued').hidden) return;
+  const { id, command } = session.deviceEdit;
+  const rotate = command === 'rotate';
+  if (rotate && !confirm('确认为 ' + id + ' 轮换密钥？新密钥仅显示一次。')) return;
+  if (!rotate && !confirm('保存限额后将通知该设备的现有中继连接断开，重连时应用新限额。确定继续？')) return;
+  return run(async s => {
+    const data = await api(s, command, rotate
+      ? { id, graceSeconds: numberField('graceSeconds', 86400) }
+      : { id, maxConnections: numberField('editConnections', 128), rateKbps: numberField('editRate', 1000000) });
+    if (s !== session) return;
+    closeDeviceEdit();
+    if (rotate) showDeviceToken(data);
+    await refresh(s);
+    if (session === s && data.pending) text('notice', '策略已生效，部分连接的断开通知正在重试。');
   });
 };
 $('clear').onclick = () => { clearToken(); if (session) controls(session); };
@@ -369,7 +508,7 @@ $('mode').onclick = () => run(async s => {
 });
 $('logout').onclick = () => {
   // 退出不等待审计请求，鉴权状态立即清除；审计失败不重试。
-  if (session) api({ key: session.key, abort: new AbortController() }, 'logout', {}).catch(() => {});
+  if (session?.token) api({ token: session.token, abort: new AbortController() }, 'logout', {}).catch(() => {});
   exit();
 };
 $('interval').onchange = schedule;
@@ -445,7 +584,7 @@ $('probe').onclick = () => run(async s => {
   }
 });`;
 
-export function consolePage(request) {
+export function consolePage(request, totpRequired = false) {
   const nonce = crypto.randomUUID();
   const url = request && new URL(request.url);
   // 部分浏览器的 'self' 不覆盖 WSS。只放行当前主机的回显路径，拒绝拼入任意 CSP 指令。
@@ -455,7 +594,7 @@ export function consolePage(request) {
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>节点管理 · KuKu Relay</title><style nonce="${nonce}">${styles}</style>
-</head><body>${markup}<script nonce="${nonce}">${script}</script></body></html>`, {
+</head><body>${markup(totpRequired)}<script nonce="${nonce}">${script}</script></body></html>`, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',

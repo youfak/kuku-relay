@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Policy } from '../src/policy.js';
+import { createHash } from 'node:crypto';
+const hash = token => createHash('sha256').update(token).digest('hex');
 
 function fixture() {
   let rows = new Map();
@@ -118,4 +120,103 @@ test('审计写入失败时回滚凭证变更', async () => {
   assert.throws(() => policy.change('revoke', id), /audit write failed/);
   assert.equal(await db.open().verify(token), id);
   assert.equal(policy.list().devices.length, 1);
+});
+
+test('绑定设备轮换只保留上一代，限额同步更新，宽限期不能延长原截止时间', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const db = fixture();
+  const p = db.open();
+  const publicKeyHex = 'ab'.repeat(32);
+  const first = await p.issue('绑定设备', { ttlSeconds: 120, publicKeyHex, maxConnections: 4, rateKbps: 200 });
+  const { id } = first;
+  assert.match(first.token, /^krb_[0-9a-f]{64}$/);
+  assert.deepEqual(p.grant(hash(first.token)), { id, rev: 0, expiresAt: 1_120_000, publicKeyHex, maxConnections: 4, rateKbps: 200 });
+  const second = await p.rotate(id, 10);
+  assert.match(second.token, /^krb_[0-9a-f]{64}$/);
+  assert.equal(p.current(id, 0).expiresAt, 1_010_000);
+  assert.ok(p.limits(id, 1, 10));
+  for (const [rev, grant] of [first, second].entries()) {
+    assert.deepEqual(p.grant(hash(grant.token)), p.current(id, rev));
+    assert.equal(p.current(id, rev).rateKbps, 10);
+    assert.equal(p.current(id, rev).maxConnections, 1);
+  }
+  const third = await p.rotate(id, 86400);
+  assert.equal(p.grant(hash(first.token)), null);
+  assert.equal(p.current(id, 0), null);
+  assert.equal(p.current(id, 1).expiresAt, 1_120_000);
+  const state = db.open().list();
+  assert.equal(state.devices[0].graceUntil, 1_120_000);
+  assert.equal(state.devices[0].publicKeyHex, publicKeyHex);
+  assert.deepEqual(state.audit.map(e => e.action), ['rotate', 'limits', 'rotate', 'issue']);
+  for (const { token } of [first, second, third]) {
+    assert.ok(!db.stored().includes(token));
+    assert.ok(!JSON.stringify(state).includes(hash(token)));
+  }
+  t.mock.timers.tick(120000);
+  for (const { token } of [second, third]) assert.equal(await p.verify(token), null);
+  assert.equal(p.current(id, 2), null);
+  assert.equal(await p.rotate(id, 1), null);
+});
+
+test('轮换旧代准时到期、两代封禁和撤销同时生效，重启后仍有效', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const db = fixture();
+  const p = db.open();
+  const { token, id } = await p.issue('电脑');
+  const second = await p.rotate(id, 1);
+  assert.equal(await p.verify(token), id);
+  assert.ok(p.change('block', id));
+  assert.equal(p.current(id, 0), null);
+  assert.equal(await p.verify(second.token), null);
+  assert.equal(await p.rotate(id, 0), null);
+  assert.ok(p.change('unblock', id));
+  assert.equal(await p.verify(token), id);
+  t.mock.timers.tick(1000);
+  assert.equal(await p.verify(token), null);
+  assert.equal(p.list().devices[0].graceUntil, 0);
+  const third = await p.rotate(id, 0);
+  assert.equal(await p.verify(second.token), null);
+  const fourth = await p.rotate(id, 30);
+  assert.ok(p.change('revoke', id));
+  assert.equal(await db.open().verify(third.token), null);
+  assert.equal(await db.open().verify(fourth.token), null);
+  assert.equal(db.open().current(id, 3), null);
+});
+
+test('旧版字符串索引兼容及异常策略参数拒绝，不写入无效状态', async () => {
+  const db = fixture();
+  const p = db.open();
+  const id = '0123456789abcdef';
+  const token = 'krd_' + '1'.repeat(64);
+  db.kv.put('policy:devices', [{ id, label: 'Legacy', blocked: false, createdAt: 12, hash: hash(token) }]);
+  db.kv.put('policy:key:' + hash(token), id);
+  assert.equal(p.lookup(hash(token)), id);
+  assert.deepEqual(p.current(id, 0), { id, rev: 0, expiresAt: 0, maxConnections: 0, rateKbps: 0, publicKeyHex: '' });
+  const before = db.writes();
+  for (const bad of [null, [], { ttlSeconds: -1 }, { ttlSeconds: 31536001 }, { rateKbps: '123' },
+    { maxConnections: 129 }, { publicKeyHex: 'A'.repeat(64) }, { publicKeyHex: 1 }]) {
+    assert.equal(await p.issue('bad', bad), null);
+  }
+  for (const bad of [-1, 0.9, '1', 86401]) assert.equal(await p.rotate(id, bad), null);
+  assert.equal(p.limits(id, -5, 0), false);
+  assert.equal(p.limits(id, 0, 1_000_001), false);
+  assert.equal(db.writes(), before);
+  const updated = await p.rotate(id, 0);
+  assert.equal(await db.open().verify(token), null);
+  assert.equal(await db.open().verify(updated.token), id);
+});
+
+test('并发轮换只有一代成功，撤销不会被较慢的轮换任务覆盖', async () => {
+  const db = fixture();
+  const p = db.open();
+  const first = await p.issue('手机');
+  const grants = (await Promise.all([p.rotate(first.id, 30), p.rotate(first.id, 30)])).filter(Boolean);
+  assert.equal(grants.length, 1);
+  assert.equal(p.grant(hash(grants[0].token)).rev, 1);
+  const pending = p.rotate(first.id, 10);
+  assert.ok(p.change('revoke', first.id));
+  assert.equal(await pending, null);
+  assert.equal(p.current(first.id, 1), null);
+  assert.ok(!db.stored().includes(hash(grants[0].token)));
+  assert.ok(!db.stored().includes(hash(first.token)));
 });

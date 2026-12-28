@@ -1,13 +1,15 @@
 import { Policy } from './policy.js';
+import { DeviceRegistry } from './device.js';
 
 export const SAMPLE_RATE = 64;
 const DAY = 86_400_000;
 
 // 复用 Directory 绑定但只在 /admin 对象中实例化，与在线设备的 KV 和附件隔离。
 export class Control {
-  constructor(ctx) {
+  constructor(ctx, env) {
     this.kv = ctx.storage.kv;
     this.policy = new Policy(ctx);
+    this.registry = new DeviceRegistry(ctx, env, this.policy);
     this.tickets = new Map();
     this.lastFailure = -Infinity;
     this.recent = [];
@@ -15,7 +17,7 @@ export class Control {
     this.saved = -Infinity;
   }
 
-  #usage(now, up = 0, down = 0, sample = 0) {
+  #usage(now, up = 0, down = 0, sample = 0, recent) {
     const day = Math.floor(now / DAY);
     if (this.totals?.day !== day) {
       this.totals = { day, up: 0, down: 0, samples: 0 };
@@ -30,9 +32,18 @@ export class Control {
     const second = Math.floor(now / 1000);
     this.recent = this.recent.filter(b => b.second > second - 10);
     if (up || down) {
-      if (this.recent.at(-1)?.second !== second) this.recent.push({ second, up: 0, down: 0 });
-      this.recent.at(-1).up += up;
-      this.recent.at(-1).down += down;
+      // 新版按事件时间合并，兼容旧版只发累计增量的房间。
+      for (const b of recent ?? [{ second, up, down }]) {
+        if (!Number.isSafeInteger(b?.second) || b.second <= second - 10 || b.second > second ||
+            !Number.isSafeInteger(b.up) || !Number.isSafeInteger(b.down) || b.up < 0 || b.down < 0) continue;
+        let bin = this.recent.find(slot => slot.second === b.second);
+        if (!bin) {
+          bin = { second: b.second, up: 0, down: 0 };
+          this.recent.push(bin);
+        }
+        bin.up += b.up;
+        bin.down += b.down;
+      }
     }
     if (up || down || sample) {
       // 全节点合并写入；最后一批也会落盘。只在有未落盘数据时保留一次定时器。
@@ -50,13 +61,21 @@ export class Control {
     this.saved = Date.now();
   }
 
-  traffic({ up, down }) {
-    if ([up, down].every(n => Number.isSafeInteger(n) && n >= 0)) this.#usage(Date.now(), up, down);
+  traffic({ up, down, day, recent }) {
+    const now = Date.now();
+    if ((day === undefined || day === Math.floor(now / DAY)) &&
+        [up, down].every(n => Number.isSafeInteger(n) && n >= 0) &&
+        (recent === undefined || (Array.isArray(recent) && recent.length <= 10))) {
+      this.#usage(now, up, down, 0, recent);
+    }
+    return this.liveUntil ?? 0;
   }
 
   sample() { this.#usage(Date.now(), 0, 0, 1); }
 
   #status(now) {
+    // 覆盖 60 秒刷新档，查看停止后自动失效，不写 KV 或安排常驻定时器。
+    this.liveUntil = now + 75_000;
     const totals = this.#usage(now);
     const rate = field => this.recent.reduce((sum, b) => sum + b[field], 0) / 10;
     return {
@@ -75,17 +94,36 @@ export class Control {
     switch (action) {
       case 'status': return this.#status(now);
       case 'shared': return this.kv.get('deviceOnly') !== true;
-      case 'verify': return !!this.policy.lookup(data.hash);
+      case 'verify': return this.registry.verify(data);
+      case 'acquire': return this.registry.acquire(data);
+      case 'release': return this.registry.release(data);
+      case 'debit': return this.registry.debit(data);
       case 'mode':
         if (typeof data.deviceOnly !== 'boolean') return null;
-        if (data.deviceOnly && !this.policy.list().devices.some(d => !d.blocked)) return null;
+        if (data.deviceOnly && !this.policy.list().devices.some(d => !d.blocked && (!d.expiresAt || d.expiresAt > now))) return null;
         this.kv.put('deviceOnly', data.deviceOnly);
         this.policy.log(data.deviceOnly ? 'device_only' : 'shared_enabled');
         break;
       case 'block': case 'unblock': case 'revoke':
         if (!this.policy.change(action, data.id)) return null;
+        if (action !== 'unblock') {
+          this.registry.buckets.delete(data.id);
+          if (action === 'revoke') {
+            for (const key of '0123456789abcdef') this.kv.delete('proof:' + data.id + ':' + key);
+          }
+          return { ok: true, pending: await this.registry.refresh(data.id) };
+        }
         break;
-      case 'issue': return this.policy.issue(data.label);
+      case 'issue': return this.policy.issue(data.label, data);
+      case 'rotate': {
+        const issued = await this.policy.rotate(data.id, data.graceSeconds);
+        if (!issued) return null;
+        return { ...issued, pending: await this.registry.refresh(data.id) };
+      }
+      case 'limits':
+        if (!this.policy.limits(data.id, data.maxConnections, data.rateKbps)) return null;
+        this.registry.buckets.delete(data.id);
+        return { ok: true, pending: await this.registry.refresh(data.id, true) };
       case 'probe': {
         for (const [key, until] of this.tickets) if (until <= now) this.tickets.delete(key);
         if (this.tickets.size >= 32) return null;

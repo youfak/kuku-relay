@@ -5,6 +5,7 @@ import { consolePage } from '../src/console.js';
 
 const request = new Request('https://relay.test/admin');
 const password = 'test-only-administrator-key-for-local-console';
+const grant = { ok: true, session: 'a'.repeat(64), now: 0, expiresAt: 900_000 };
 const ticket = 'b'.repeat(32);
 const forged = '<svg onload="alert(1)">';
 const state = {
@@ -36,8 +37,8 @@ test('管理页采用每响应独立 nonce，仅允许同源请求与指定 WebS
 });
 
 // 直接运行页面实际发出的脚本，不连接公网、不依赖额外 DOM 库。
-async function client(handler, WebSocket, confirm) {
-  const html = await consolePage(request).text();
+async function client(handler, WebSocket, confirm, totp = false) {
+  const html = await consolePage(request, totp).text();
   const elements = new Map();
   const listeners = {};
   const calls = [];
@@ -60,7 +61,7 @@ async function client(handler, WebSocket, confirm) {
   };
   vm.runInNewContext(script(html), {
     document, location: new URL(request.url), window: document, performance,
-    setTimeout, clearTimeout, AbortController, AbortSignal, WebSocket, confirm,
+    setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout, AbortController, AbortSignal, WebSocket, confirm,
     fetch: async (url, init) => {
       calls.push({ url, init });
       return handler(url, init);
@@ -86,11 +87,24 @@ test('登录失败不显示管理信息，清理密码，没有 URL 凭据', asy
   assert.equal(calls[0].init.body, '{}');
 });
 
+test('管理员密钥和 OTP 只传登录接口，后续和退出使用会话', async () => {
+  const { get, login, calls } = await client(url => Response.json(url.endsWith('/login') ? grant : state),
+    undefined, undefined, true);
+  get('otp').value = '012345';
+  await login();
+  assert.equal(get('otp').value, '');
+  assert.equal(JSON.parse(calls[0].init.body).otp, '012345');
+  assert.equal(calls[1].init.headers.Authorization, 'Session ' + grant.session);
+  get('logout').onclick();
+  assert.equal(calls[2].init.headers.Authorization, 'Session ' + grant.session);
+  assert.ok(!JSON.stringify(calls.slice(1)).includes(password));
+});
+
 test('预算警戒线暂停自动刷新；设备名称只渲染文本；退出后延迟签发不回填密钥', async () => {
   let complete;
   const { get, login, calls } = await client(url => {
     if (url.endsWith('/issue')) return new Promise(resolve => { complete = resolve; });
-    return Response.json(url.endsWith('/login') ? { ok: true } : state);
+    return Response.json(url.endsWith('/login') ? grant : state);
   });
   await login();
   assert.equal(get('dashboard').hidden, false);
@@ -115,6 +129,7 @@ test('预算警戒线暂停自动刷新；设备名称只渲染文本；退出�
 test('切换模式必须确认；成功后重新读取策略；无可用设备时不能关闭共享', async () => {
   let deviceOnly = false, approve = false;
   const { get, calls, login } = await client((url, init) => {
+    if (url.endsWith('/login')) return Response.json(grant);
     if (url.endsWith('/mode')) deviceOnly = JSON.parse(init.body).deviceOnly;
     return Response.json({ ...state, deviceOnly });
   }, undefined, () => approve);
@@ -126,7 +141,7 @@ test('切换模式必须确认；成功后重新读取策略；无可用设备�
   assert.equal(calls[2].url, '/admin/api/mode');
   assert.equal(calls[3].url, '/admin/api/status');
   assert.equal(get('policy').textContent, '仅设备密钥');
-  const empty = await client(() => Response.json({ ...state, devices: [] }));
+  const empty = await client(url => Response.json(url.endsWith('/login') ? grant : { ...state, devices: [] }));
   await empty.login();
   assert.equal(empty.get('mode').disabled, true);
 });
@@ -149,7 +164,7 @@ test('连接诊断只传短票据子协议，连续回显五次并关闭', async
     close() { closed = true; }
   }
   const { get, login, calls } = await client(url => Response.json(
-    url.endsWith('/probe') ? { ticket } : { ...state, usage: { ...state.usage, requests: null } }
+    url.endsWith('/login') ? grant : url.endsWith('/probe') ? { ticket } : { ...state, usage: { ...state.usage, requests: null } }
   ), FakeWebSocket);
   await login();
   assert.equal(get('meter').hidden, true);

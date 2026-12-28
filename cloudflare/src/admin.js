@@ -4,7 +4,7 @@ import { readiness } from './readiness.js';
 import { SAMPLE_RATE } from './control.js';
 
 const readOnly = new Set(['status', 'ready']);
-const writes = new Set(['login', 'logout', 'mode', 'issue', 'block', 'unblock', 'revoke', 'probe']);
+const writes = new Set(['login', 'logout', 'mode', 'issue', 'block', 'unblock', 'revoke', 'probe', 'limits', 'rotate']);
 const control = env => env.DIRECTORY.getByName('/admin');
 const forbidden = () => failure(401, 'unauthorized');
 const invalid = () => failure(400, 'invalid request');
@@ -16,13 +16,21 @@ export function sampleUsage(env, ctx) {
   }
 }
 
-export async function relayAuthorized(env, token, digest, shared) {
+export async function relayAuthorized(env, token, digest, shared, request, url) {
   if (env.KUKU_ADMIN_KEY === undefined) return shared;
   if (shared) return control(env).manage('shared');
-  if (!/^krd_[a-f0-9]{64}$/.test(token)) return false;
+  if (!/^kr[db]_[a-f0-9]{64}$/.test(token)) return false;
+  let proof;
+  if (token.startsWith('krb_')) {
+    const header = request.headers.get('x-kuku-device-proof') ?? '';
+    if (url.protocol !== 'https:' || url.searchParams.has('token') || header.length !== 172 ||
+        url.href.length > 4096) return false;
+    proof = { method: request.method, host: url.host.toLowerCase(), path: url.pathname,
+      query: url.search.slice(1), header };
+  }
   // 使用入口已经算好的摘要。原始设备密钥不转交给 Durable Object。
   const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
-  return control(env).manage('verify', { hash });
+  return control(env).manage('verify', { hash, proof });
 }
 
 async function readInput(request) {
@@ -79,7 +87,7 @@ export async function adminRoute(request, url, env, ctx) {
   if (url.search || (origin && origin !== url.origin) ||
       request.headers.get('sec-fetch-site') === 'cross-site') return failure(403, 'forbidden');
   if (url.pathname === '/admin' || url.pathname === '/admin/') {
-    return request.method === 'GET' ? consolePage(request) : failure(405, 'method not allowed');
+    return request.method === 'GET' ? consolePage(request, env.KUKU_ADMIN_TOTP_SECRET !== undefined) : failure(405, 'method not allowed');
   }
   const ip = request.headers.get('cf-connecting-ip') || 'local';
   if (!(await env.ADMISSION.limit({ key: 'admin:' + ip })).success) return failure(429, 'too many requests');
@@ -89,10 +97,36 @@ export async function adminRoute(request, url, env, ctx) {
   if (!readOnly.has(action) && !writes.has(action)) return failure(404, 'not found');
   if (request.method !== (readOnly.has(action) ? 'GET' : 'POST')) return failure(405, 'method not allowed');
 
-  const value = /^Bearer ([!-~]{32,256})$/i.exec(request.headers.get('authorization') || '')?.[1];
-  if (!value || value.length !== key.length ||
-      !crypto.subtle.timingSafeEqual(key, new TextEncoder().encode(value))) {
-    if (action === 'login') ctx.waitUntil(stub.manage('login_failed').catch(() => {}));
+  const auth = request.headers.get('authorization') ?? '';
+  const value = /^Bearer ([!-~]{32,256})$/i.exec(auth)?.[1];
+  const session = /^Session ([a-f0-9]{64})$/i.exec(auth)?.[1];
+  const validKey = value && value.length === key.length &&
+    crypto.subtle.timingSafeEqual(key, new TextEncoder().encode(value));
+  if (action === 'login') {
+    const fail = () => ctx.waitUntil(stub.manage('login_failed').catch(() => {}));
+    if (!validKey) {
+      fail();
+      return forbidden();
+    }
+    const input = await readInput(request);
+    if (!input) return invalid();
+    const grant = await stub.manage('admin_session', { op: 'login', otp: input.otp });
+    if (!grant?.ok) {
+      fail();
+      if (grant?.status === 429) return failure(429, 'too many requests');
+      if (grant?.status === 503) return failure(503, 'invalid admin configuration');
+      return forbidden();
+    }
+    await stub.manage('login');
+    return Response.json(grant);
+  }
+  // 第二因子设置后，长期密钥只能用于登录；其余管理操作必须提供尚未过期的会话。
+  if (!session && (!validKey || env.KUKU_ADMIN_TOTP_SECRET !== undefined)) return forbidden();
+  const body = readOnly.has(action) ? null : await readInput(request);
+  if (!readOnly.has(action) && !body) return invalid();
+  if (session && !(await stub.manage('admin_session', {
+    op: action === 'logout' ? 'logout' : 'check', session,
+  }))?.ok) {
     return forbidden();
   }
   if (action === 'ready') {
@@ -107,8 +141,9 @@ export async function adminRoute(request, url, env, ctx) {
     state.usage.budget = Number.isSafeInteger(budget) && budget > 0 ? budget : 100_000;
     return Response.json({ ...state, ...buildInfo(env), online });
   }
-  const body = await readInput(request);
-  if (!body) return invalid();
-  const result = await stub.manage(action, { label: body.label, id: body.id, deviceOnly: body.deviceOnly });
+  const { label, id, deviceOnly, ttlSeconds, graceSeconds, maxConnections, rateKbps, publicKeyHex } = body;
+  const result = await stub.manage(action, {
+    label, id, deviceOnly, ttlSeconds, graceSeconds, maxConnections, rateKbps, publicKeyHex,
+  });
   return result ? Response.json(result) : invalid();
 }

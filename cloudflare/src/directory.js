@@ -1,5 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { Control } from './control.js';
+import { adminSession } from './admin-session.js';
+import { admitDevice, releaseDevice } from './device.js';
 import { failure, sanitizeAddresses } from './protocol.js';
 
 const TTL = 40_000;
@@ -182,15 +184,46 @@ export class Directory extends DurableObject {
   // 等待者仅在对应 HTTP 请求存活期间驻留内存，打洞令牌与即时应答不写入 KV 或附件。
   #pending = new Map();
   #control;
+  #opening = new Set();
 
   #admin() {
     if (this.ctx.id.name !== '/admin') throw new Error('wrong object');
-    return this.#control ??= new Control(this.ctx);
+    return this.#control ??= new Control(this.ctx, this.env);
   }
 
-  manage(action, data) { return this.#admin().run(action, data); }
-  recordTraffic(delta) { this.#admin().traffic(delta); }
+  manage(action, data) {
+    if (action === 'admin_session') {
+      this.#admin();
+      return adminSession(this.ctx, this.env, data);
+    }
+    return this.#admin().run(action, data);
+  }
+  recordTraffic(delta) { return this.#admin().traffic(delta); }
   sampleRequest() { this.#admin().sample(); }
+
+  async alarm() {
+    if (this.ctx.id.name === '/admin') await this.#admin().registry.alarm();
+  }
+
+  hasLease(key) {
+    return this.ctx.getWebSockets().some(ws =>
+      ws.readyState === WebSocket.OPEN && snapshot(ws).owner?.key === key);
+  }
+
+  terminateLeases(keys) {
+    const closing = new Set(keys);
+    for (const pending of this.#opening) {
+      for (const key of closing) pending.add(key);
+    }
+    let count = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (closing.has(snapshot(ws).owner?.key)) {
+        this.#close(ws, 4403, 'device authorization ended');
+        count++;
+      }
+    }
+    return count;
+  }
 
   online() {
     // 只返回在线标识与上报时间，避免将 IP、地址候选或公钥带进控制台。
@@ -222,6 +255,7 @@ export class Directory extends DurableObject {
 
   #close(ws, code, reason) {
     this.#cancelPending(ws);
+    releaseDevice(this.ctx, this.env, snapshot(ws).owner);
     if (ws.readyState === WebSocket.OPEN) ws.close(code, reason);
   }
 
@@ -269,10 +303,27 @@ export class Directory extends DurableObject {
         }
         if (!expired) return failure(503, 'signal directory full');
       }
-      const [client, server] = Object.values(new WebSocketPair());
-      this.ctx.acceptWebSocket(server);
-      save(server, { observed_ip, opened: Date.now() });
-      return new Response(null, { status: 101, webSocket: client });
+      const cancelled = new Set();
+      if (this.#opening.size >= CAPACITY) return failure(429, 'too many pending signals');
+      this.#opening.add(cancelled);
+      let owner;
+      try {
+        owner = await admitDevice(this.ctx, this.env, request);
+        if (owner && cancelled.has(owner.key)) return failure(403, 'authorization ended');
+        if (this.ctx.getWebSockets().filter(ws => ws.readyState === WebSocket.OPEN).length >= CAPACITY) {
+          return failure(503, 'signal directory full');
+        }
+        const [client, server] = Object.values(new WebSocketPair());
+        this.ctx.acceptWebSocket(server);
+        save(server, { observed_ip, opened: Date.now(), owner });
+        owner = null;
+        return new Response(null, { status: 101, webSocket: client });
+      } catch (err) {
+        return failure(err.status || 503, 'signal admission failed');
+      } finally {
+        this.#opening.delete(cancelled);
+        releaseDevice(this.ctx, this.env, owner);
+      }
     }
 
     const body = await readBody(request);
@@ -332,6 +383,7 @@ export class Directory extends DurableObject {
     const answer = { ok: true, punched: false, observed_ip, host_addrs: found?.wan_addrs ?? [], peer: found };
     // 复用已获取的信令连接数，不另查房间，也不把信令占用率当作 CPU 负载。
     if (found) {
+      answer.relay_load_kind = 'signal_slots';
       answer.relay_load_percent = Math.min(100, Math.round(100 * sockets.length / CAPACITY));
       answer.host_rtt_ms = boundedRtt(found.relay_rtt_ms);
     }
@@ -376,6 +428,9 @@ export class Directory extends DurableObject {
     const { type, payload } = frame;
     const state = snapshot(ws);
     const { observed_ip } = state;
+    if (state.owner?.expiresAt && state.owner.expiresAt <= Date.now()) {
+      return this.#close(ws, 4403, 'device authorization ended');
+    }
     if (type === 'register_host') {
       const peer = await summarize(payload?.registration);
       if (!peer) return fail('invalid_registration', 'invalid registration');
@@ -427,6 +482,7 @@ export class Directory extends DurableObject {
 
   webSocketClose(ws) {
     this.#cancelPending(ws);
+    releaseDevice(this.ctx, this.env, snapshot(ws).owner);
     if (ws.readyState === WebSocket.CLOSING) ws.close();
   }
 

@@ -76,9 +76,13 @@ export class Uplink {
     this.#bytes = this.#count = 0;
   }
 
+  has(seq) {
+    return seq !== 0n && (seq < this.#expected || this.#pending.has(seq));
+  }
+
   push(seq, frames) {
     if (seq === 0n) return frames;
-    if (seq < this.#expected || this.#pending.has(seq)) return [];
+    if (this.has(seq)) return [];
     if (seq > this.#expected + REORDER_WINDOW) {
       throw wireError(410, 'uplink sequence window exceeded');
     }

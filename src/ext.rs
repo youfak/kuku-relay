@@ -377,12 +377,15 @@ impl RelayExtBag {
 
     // 节点负载只由中继生成，不能用打洞回包中的同名扩展覆盖。
     pub(crate) fn set_pool_hints(&mut self, load: Option<usize>, host_rtt: Option<u64>) {
-        self.remove_keys(&["relay_load_percent", "host_rtt_ms"]);
+        self.remove_keys(&["relay_load_kind", "relay_load_percent", "host_rtt_ms"]);
         if let Some(percent) = load && self.len() < MAX_EXT_KEYS_PER_MAP {
             self.0.insert("relay_load_percent".into(), percent.min(100).into());
         }
         if let Some(ms @ 1..) = host_rtt && self.len() < MAX_EXT_KEYS_PER_MAP {
             self.0.insert("host_rtt_ms".into(), ms.min(30_000).into());
+        }
+        if self.len() < MAX_EXT_KEYS_PER_MAP {
+            self.0.insert("relay_load_kind".into(), "session_slots".into());
         }
     }
 
