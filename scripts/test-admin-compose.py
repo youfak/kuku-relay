@@ -65,6 +65,9 @@ if __name__ == "__main__":
     case("ssh", None, KUKU_ADMIN_BIND="0.0.0.0")
     case("ssh", None, KUKU_ADMIN_PORT="19010")
     case("domain", [], **DOMAIN)
+    # 反代未指定外部端口时，Compose 仍需保留 17690 回源，WSS 公网默认 443。
+    case("domain", [], **DOMAIN, RELAY_PUBLIC_PORT="", KUKU_RELAY_DOMAIN="relay.example.com")
+    case("ssh", None, RELAY_PUBLIC_PORT="", KUKU_ADMIN_PORT="17690")
     case("domain", ["STOP", "RELAY", "CADDY"], "up", **DOMAIN, KUKU_RELAY_DOMAIN="relay.example.com")
     case("domain", None, **DOMAIN, KUKU_RELAY_DOMAIN="ADMIN.example.com")
     case("domain", None, **DOMAIN, KUKU_RELAY_DOMAIN="https://relay.example.com")

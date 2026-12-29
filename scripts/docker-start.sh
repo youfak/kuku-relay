@@ -15,9 +15,12 @@ UNINSTALL_MODE=0
 PURGE_IMAGE=0
 CLI_SELF_HOSTED=0
 CLI_NO_AUTO_UPDATE=0
+CLI_PROXY_TLS=0
+CLI_TRUST_PROXY=0
 CLI_PORT=""
 CLI_PUBLIC_PORT=""
 CLI_PUBLIC_IP=""
+CLI_PUBLIC_URL=""
 CLI_KEY=""
 SHOW_KEY=0
 CLI_ENROLL_TOKEN=""
@@ -29,6 +32,9 @@ while [[ $# -gt 0 ]]; do
     --port|-p) CLI_PORT="${2:-}"; shift 2 ;;
     --public-port) CLI_PUBLIC_PORT="${2:-}"; shift 2 ;;
     --public-ip) CLI_PUBLIC_IP="${2:-}"; shift 2 ;;
+    --public-url) CLI_PUBLIC_URL="${2:-}"; shift 2 ;;
+    --proxy-tls) CLI_PROXY_TLS=1; shift ;;
+    --trust-proxy) CLI_TRUST_PROXY=1; shift ;;
     --key|--access-key|-k) CLI_KEY="${2:-}"; shift 2 ;;
     --enroll-token) CLI_ENROLL_TOKEN="${2:-}"; shift 2 ;;
     --cloud-url) CLI_CLOUD_URL="${2:-}"; shift 2 ;;
@@ -48,8 +54,11 @@ Usage: docker-start.sh [OPTIONS]
 
 Options:
   --port, -p <PORT>          Host/container TCP+UDP listen port
-  --public-port <EXT_PORT>   External NAT mapped port shown in Server URL (defaults to --port)
+  --public-port <EXT_PORT>   External NAT/proxy port shown in Server URL (defaults to 443 with --proxy-tls, else --port)
   --public-ip <HOST>         Explicit public IP or domain name shown in Server URL
+  --public-url <URL>         Public ws(s):// or http(s):// URL (overrides public host/port in the banner)
+  --proxy-tls                TLS is terminated by a reverse proxy (defaults external port to 443)
+  --trust-proxy              Honor forwarded IP headers from trusted local proxies
   --self-hosted              Run/switch strictly into Private Self-Hosted Mode (preserves volume)
   --key, -k <ACCESS_KEY>     Shared Access Key >= 8 chars for Self-Hosted Mode (default: auto-generated)
   --enroll-token <TOKEN>     Single-use enrollment token for Community Contributed Mode (-v kuku-relay-state:/data)
@@ -174,6 +183,63 @@ validate_public_ip() {
   fi
 }
 
+is_truthy() {
+  local raw
+  raw="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  case "$raw" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 公网 URL 会进入启动信息和导入码。拒绝凭据、查询和片段，错误不回显原文。
+resolve_public_endpoints() {
+  local host="$PUBLIC_IP" port="$RAW_PUBLIC_PORT" suffix="" tls="$PROXY_TLS"
+  if [[ -n "$PUBLIC_URL" ]]; then
+    local scheme rest authority
+    local authority_re='^([[:alnum:]_.-]+|\[[[:xdigit:].:]+\])(:([0-9]{1,5}))?$'
+    [[ "$PUBLIC_URL" == *://* && ! "$PUBLIC_URL" =~ [[:cntrl:][:space:]] &&
+       "$PUBLIC_URL" != *'?'* && "$PUBLIC_URL" != *'#'* && "$PUBLIC_URL" != *'\'* ]] ||
+      die "Invalid public URL: expected public host, optional port and path only."
+    scheme="$(printf '%s' "${PUBLIC_URL%%://*}" | tr '[:upper:]' '[:lower:]')"
+    case "$scheme" in
+      https|wss) tls=1 ;;
+      http|ws) tls=0 ;;
+      *) die "Invalid public URL: expected wss://, https://, ws:// or http://." ;;
+    esac
+    rest="${PUBLIC_URL#*://}"
+    authority="${rest%%/*}"
+    [[ "$authority" =~ $authority_re ]] || die "Invalid public URL: malformed host or port."
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[3]:-}"
+    if [[ -n "$port" ]] && (( 10#$port < 1 || 10#$port > 65535 )); then
+      die "Invalid public URL: expected port 1..65535."
+    fi
+    suffix="${rest:${#authority}}"
+    while [[ "$suffix" == */ ]]; do suffix="${suffix%/}"; done
+  else
+    if [[ -z "$port" ]]; then
+      if [[ "$PROXY_TLS" == 1 ]]; then port=443; else port="$PORT"; fi
+    fi
+    if [[ -n "$HOST_TLS_CERT_DIR" ]] || [[ -n "${RELAY_TLS_CERT:-}${RELAY_TLS_CERT_PEM:-}" && -n "${RELAY_TLS_KEY:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
+      tls=1
+    fi
+    if [[ "$host" == *:* && "$host" != \[*\] ]]; then host="[$host]"; fi
+  fi
+
+  local ws_scheme=ws http_scheme=http default_port=80
+  if [[ "$tls" == 1 ]]; then
+    ws_scheme=wss
+    http_scheme=https
+    default_port=443
+  fi
+  if [[ -n "$port" ]] && (( 10#$port != default_port )); then
+    host+=":$((10#$port))"
+  fi
+  WS_URL="${ws_scheme}://${host}${suffix}"
+  HEALTH_URL="${http_scheme}://${host}/healthz"
+}
+
 validate_access_key() {
   local val="$1"
   local re='^[A-Za-z0-9._:@+=/-]+$'
@@ -261,11 +327,33 @@ fi
 PORT="${CLI_PORT:-${RELAY_PORT:-17690}}"
 validate_port "$PORT" "listen port"
 
-PUBLIC_PORT="${CLI_PUBLIC_PORT:-${RELAY_PUBLIC_PORT:-$PORT}}"
-validate_port "$PUBLIC_PORT" "public port"
+RAW_PUBLIC_PORT="${CLI_PUBLIC_PORT:-${RELAY_PUBLIC_PORT:-}}"
+if [[ "$RAW_PUBLIC_PORT" == "0" ]]; then
+  RAW_PUBLIC_PORT=""
+fi
+if [[ -n "$RAW_PUBLIC_PORT" ]]; then
+  validate_port "$RAW_PUBLIC_PORT" "public port"
+fi
 
-PUBLIC_IP="${CLI_PUBLIC_IP:-${RELAY_PUBLIC_IP:-$(detect_default_ip)}}"
-validate_public_ip "$PUBLIC_IP"
+PUBLIC_URL="${CLI_PUBLIC_URL:-${RELAY_PUBLIC_URL:-}}"
+
+PROXY_TLS=0
+if [[ "$CLI_PROXY_TLS" -eq 1 ]] || is_truthy "${RELAY_PROXY_TLS:-}"; then
+  PROXY_TLS=1
+fi
+
+TRUST_PROXY=0
+if [[ "$CLI_TRUST_PROXY" -eq 1 ]] || is_truthy "${RELAY_TRUST_PROXY:-}"; then
+  TRUST_PROXY=1
+fi
+
+PUBLIC_IP="${CLI_PUBLIC_IP:-${RELAY_PUBLIC_IP:-}}"
+if [[ -z "$PUBLIC_IP" && -z "$PUBLIC_URL" ]]; then
+  PUBLIC_IP="$(detect_default_ip)"
+fi
+if [[ -n "$PUBLIC_IP" ]]; then
+  validate_public_ip "$PUBLIC_IP"
+fi
 
 CLOUD_URL="${CLI_CLOUD_URL:-${KUKU_CLOUD_URL:-${KUKU_CLOUD_BASE_URL:-https://control-remote.kukuvm.com}}}"
 CLOUD_URL="${CLOUD_URL%/}"
@@ -278,6 +366,8 @@ if [[ -n "$HOST_TLS_CERT_DIR" ]]; then
     exit 1
   fi
 fi
+
+resolve_public_endpoints
 
 # 先检查配置。非交互部署不能依靠容器日志取回临时密钥。
 if [[ "$TARGET_MODE" == "self-hosted" ]]; then
@@ -327,13 +417,18 @@ DOCKER_ARGS=(
   --restart unless-stopped --stop-timeout 30
   --security-opt no-new-privileges:true --cap-drop ALL
   -p "${PORT}:${PORT}/tcp" -p "${PORT}:${PORT}/udp" -v "${STATE_VOLUME}:/data"
-  -e RELAY_HOST=0.0.0.0 -e RELAY_PORT="$PORT" -e RELAY_PUBLIC_PORT="$PUBLIC_PORT"
-  -e RELAY_PUBLIC_IP="$PUBLIC_IP" -e RELAY_MODE="$TARGET_MODE"
+  -e RELAY_HOST=0.0.0.0 -e RELAY_PORT="$PORT" -e RELAY_MODE="$TARGET_MODE"
   -e RELAY_MAX_CONNECTIONS -e RELAY_MAX_SESSIONS -e RELAY_SHUTDOWN_GRACE
-  -e RELAY_TLS_ONLY -e RELAY_TRUST_PROXY -e RELAY_PROXY_TLS -e RELAY_PUBLIC_URL
+  -e RELAY_TLS_ONLY
   -e KUKU_ADMIN_KEY -e KUKU_ADMIN_TOTP_SECRET -e KUKU_ADMIN_SESSION_SECONDS
   -e KUKU_ADMIN_STATE_FILE="${KUKU_ADMIN_STATE_FILE:-/data/admin.json}"
 )
+# 未指定公网端口时交由中继推导，避免监听端口覆盖反代 TLS 的默认 443。
+if [[ -n "$RAW_PUBLIC_PORT" ]]; then DOCKER_ARGS+=(-e RELAY_PUBLIC_PORT="$RAW_PUBLIC_PORT"); fi
+if [[ -n "$PUBLIC_IP" ]]; then DOCKER_ARGS+=(-e RELAY_PUBLIC_IP="$PUBLIC_IP"); fi
+if [[ -n "$PUBLIC_URL" ]]; then DOCKER_ARGS+=(-e RELAY_PUBLIC_URL="$PUBLIC_URL"); fi
+if [[ "$PROXY_TLS" == 1 ]]; then DOCKER_ARGS+=(-e RELAY_PROXY_TLS=true); fi
+if [[ "$TRUST_PROXY" == 1 ]]; then DOCKER_ARGS+=(-e RELAY_TRUST_PROXY=true); fi
 if [[ "$TARGET_MODE" == "contributed" ]]; then
   DOCKER_ARGS+=(-e KUKU_ENROLL_TOKEN -e KUKU_CLOUD_URL="$CLOUD_URL" -e RELAY_STATE_FILE=/data/contributed-state.json)
   if [[ "$CLI_NO_AUTO_UPDATE" -eq 1 || "${RELAY_AUTO_UPDATE:-}" == "false" || "${RELAY_AUTO_UPDATE:-}" == "0" ]]; then
@@ -392,14 +487,15 @@ fi
 echo "  Container       : ${CONTAINER_NAME}"
 echo "  Mode            : ${TARGET_MODE}"
 if [[ "$TARGET_MODE" == "self-hosted" ]]; then
-  WS_SCHEME="ws"
-  if [[ -n "${HOST_TLS_CERT_DIR:-}" ]] || [[ -n "${RELAY_TLS_CERT:-}${RELAY_TLS_CERT_PEM:-}" && -n "${RELAY_TLS_KEY:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
-    WS_SCHEME="wss"
+  if [[ -n "$PUBLIC_URL" || "$PROXY_TLS" == 1 ]]; then
+    echo "  Public WS URL   : ${WS_URL}"
+    echo "  Internal Listen / UDP STUN: 0.0.0.0:${PORT}"
+  else
+    echo "  WS URL          : ${WS_URL}"
   fi
-  WS_URL="${RELAY_PUBLIC_URL:-${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}}"
-  PUBKEY_OPT="${KUKU_RELAY_PUBKEY:-${SELF_HOSTED_PUBKEY_HEX:-}}"
-  echo "  WS URL          : ${WS_URL}"
+  echo "  Health Check    : ${HEALTH_URL}"
   if [[ "$SHOW_KEY" == 1 && -t 1 ]]; then
+    PUBKEY_OPT="${KUKU_RELAY_PUBKEY:-${SELF_HOSTED_PUBKEY_HEX:-}}"
     IMPORT_CODE="$(build_import_code "$WS_URL" "$ACCESS_KEY" "$PUBKEY_OPT")"
     echo "  Access Key      : ${ACCESS_KEY}"
     echo "  Import Code     : ${IMPORT_CODE}"

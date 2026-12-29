@@ -14,8 +14,20 @@ services:
     environment:
       RELAY_HOST: "0.0.0.0"
       RELAY_PORT: "${RELAY_PORT:-17690}"
-      RELAY_PUBLIC_PORT: "${RELAY_PUBLIC_PORT:-17690}"
+      # Leave empty for smart defaults: 17690 in direct mode, 443 when RELAY_PROXY_TLS=true.
+      RELAY_PUBLIC_PORT: "${RELAY_PUBLIC_PORT:-}"
       RELAY_PUBLIC_IP: "${RELAY_PUBLIC_IP:-}"
+      # Reverse Proxy TLS (Traefik / Nginx / Caddy terminating HTTPS/WSS on 443):
+      #   Traefik / Nginx / Caddy example (.env or inline):
+      #     RELAY_TRUST_PROXY=true
+      #     RELAY_PROXY_TLS=true
+      #     RELAY_PUBLIC_IP=relay.example.com           # -> wss://relay.example.com (no :17690)
+      #     # or directly: RELAY_PUBLIC_URL=wss://relay.example.com
+      #   Nginx upstream: proxy_pass http://127.0.0.1:17690; (with Upgrade/Connection headers)
+      #   Caddyfile:      relay.example.com { reverse_proxy 127.0.0.1:17690 }
+      RELAY_PUBLIC_URL: "${RELAY_PUBLIC_URL:-}"
+      RELAY_PROXY_TLS: "${RELAY_PROXY_TLS:-false}"
+      RELAY_TRUST_PROXY: "${RELAY_TRUST_PROXY:-false}"
       # Mode A (default): Private Self-Hosted Mode (auto_update_enabled = false)
       # Set your own >= 8 char Access Key before running `docker compose up -d`.
       RELAY_MODE: "${RELAY_MODE:-self-hosted}"
@@ -31,9 +43,6 @@ services:
       RELAY_MAX_SESSIONS: "${RELAY_MAX_SESSIONS:-0}"
       RELAY_SHUTDOWN_GRACE: "${RELAY_SHUTDOWN_GRACE:-8}"
       RELAY_TLS_ONLY: "${RELAY_TLS_ONLY:-false}"
-      RELAY_PUBLIC_URL: "${RELAY_PUBLIC_URL:-}"
-      RELAY_TRUST_PROXY: "${RELAY_TRUST_PROXY:-false}"
-      RELAY_PROXY_TLS: "${RELAY_PROXY_TLS:-false}"
       # Mode B: Community Contributed Mode (comment out RELAY_MODE/KUKU_RELAY_KEY above and set below):
       # RELAY_MODE: "contributed"
       # KUKU_ENROLL_TOKEN: "<ENROLL_TOKEN>"
@@ -44,11 +53,6 @@ services:
       # Optional native WSS/TLS (auto-discovers fullchain.pem+privkey.pem / cert.pem+key.pem / tls.crt+tls.key
       # and hot-reloads every 30s on renewal without restarting):
       # RELAY_TLS_CERT_DIR: "/certs"
-      #
-      # Optional Reverse Proxy TLS (Traefik / Caddy / Nginx terminating HTTPS/WSS):
-      # Set RELAY_TRUST_PROXY=true and RELAY_PUBLIC_URL=wss://relay.example.com so startup logs
-      # and the kuku-relay://v1/... Import Code advertise the public wss:// domain.
-      # Set the three variables above in .env. Leave RELAY_TLS_ONLY=false for HTTP backends.
     volumes:
       - kuku-relay-state:/data
       # Mount host certificate folder read-only for native TLS (uncomment together with RELAY_TLS_CERT_DIR):

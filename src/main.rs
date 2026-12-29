@@ -297,6 +297,7 @@ struct PublicEndpoints {
     external_port: u16,
     using_public_url: bool,
     proxy_tls: bool,
+    used_local_ip_fallback: bool,
 }
 
 fn resolve_public_endpoints(
@@ -309,21 +310,18 @@ fn resolve_public_endpoints(
 ) -> Result<PublicEndpoints, String> {
     if let Some(raw_url) = public_url_override.map(str::trim).filter(|s| !s.is_empty()) {
         let trimmed = raw_url.trim_end_matches('/');
-        // 公网地址会进入启动日志，不接受用户凭证、查询参数或片段，错误也不回显输入。
-        let (is_tls, rest) = match trimmed.split_once("://") {
-            Some(("wss" | "https", rest)) => (true, rest),
-            Some(("ws" | "http", rest)) => (false, rest),
-            _ => {
-                return Err(
-                    "invalid RELAY_PUBLIC_URL: expected wss://, https://, ws:// or http://".into(),
-                );
-            }
+        // 公网地址会写入日志；拒绝凭据和查询串，错误不回显输入。
+        let (scheme, rest) = trimmed.split_once("://")
+            .ok_or("invalid RELAY_PUBLIC_URL: expected public URL")?;
+        let is_tls = match scheme.to_ascii_lowercase().as_str() {
+            "wss" | "https" => true,
+            "ws" | "http" => false,
+            _ => return Err("invalid RELAY_PUBLIC_URL: expected wss://, https://, ws:// or http://".into()),
         };
-        let authority_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        let suffix = &rest[authority_end..];
+        let (authority, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         if authority.is_empty()
             || authority.contains('@')
+            || authority.ends_with(':')
             || rest.contains(['?', '#', '\\'])
             || rest.chars().any(|c| c.is_control() || c.is_whitespace())
         {
@@ -331,33 +329,47 @@ fn resolve_public_endpoints(
                 "invalid RELAY_PUBLIC_URL: expected public host, optional port and path only".into(),
             );
         }
-        let parsed_port = reqwest::Url::parse(trimmed)
-            .ok()
-            .and_then(|url| url.port_or_known_default())
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|_| "invalid RELAY_PUBLIC_URL: malformed host or port")?;
+        let parsed_port = parsed.port_or_known_default()
             .filter(|&p| p > 0)
-            .ok_or_else(|| "invalid RELAY_PUBLIC_URL: malformed host or port".to_owned())?;
+            .ok_or("invalid RELAY_PUBLIC_URL: malformed host or port")?;
+        let host = parsed.host_str().ok_or("invalid RELAY_PUBLIC_URL: missing host")?;
+        let normalized_authority = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
         let ws_scheme = if is_tls { "wss" } else { "ws" };
         let http_scheme = if is_tls { "https" } else { "http" };
         return Ok(PublicEndpoints {
             ws_scheme,
             http_scheme,
-            ws_url: format!("{ws_scheme}://{authority}{suffix}"),
-            http_url: format!("{http_scheme}://{authority}{suffix}"),
-            health_url: format!("{http_scheme}://{authority}/healthz"),
-            host_port: authority.to_owned(),
+            ws_url: format!("{ws_scheme}://{normalized_authority}{suffix}"),
+            http_url: format!("{http_scheme}://{normalized_authority}{suffix}"),
+            health_url: format!("{http_scheme}://{normalized_authority}/healthz"),
+            host_port: normalized_authority,
             external_port: parsed_port,
             using_public_url: true,
             proxy_tls: is_tls && !tls_enabled,
+            used_local_ip_fallback: false,
         });
     }
 
     let effective_tls = tls_enabled || proxy_tls;
     let ws_scheme = if effective_tls { "wss" } else { "ws" };
     let http_scheme = if effective_tls { "https" } else { "http" };
-    let external_port = public_port_override.filter(|&p| p > 0).unwrap_or(listen_port);
-    let display_ip = match public_host.trim() {
-        "" | "0.0.0.0" | "::" => detect_primary_local_ip(),
-        other => other.to_owned(),
+    let default_external_port = if proxy_tls { 443 } else { listen_port };
+    let external_port = public_port_override
+        .filter(|&p| p > 0)
+        .unwrap_or(default_external_port);
+    let (display_ip, used_local_ip_fallback) = match public_host.trim() {
+        "" | "0.0.0.0" | "::" => (detect_primary_local_ip(), true),
+        other => (other.to_owned(), false),
+    };
+    let display_ip = if display_ip.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{display_ip}]")
+    } else {
+        display_ip
     };
     let host_port = format!("{display_ip}:{external_port}");
     let default_port = if effective_tls { 443 } else { 80 };
@@ -376,7 +388,124 @@ fn resolve_public_endpoints(
         external_port,
         using_public_url: false,
         proxy_tls: proxy_tls && !tls_enabled,
+        used_local_ip_fallback,
     })
+}
+
+fn format_startup_banner(
+    bind_addr: SocketAddr,
+    endpoints: &PublicEndpoints,
+    visible_key: Option<&str>,
+    state: &RelayState,
+) -> String {
+    use std::fmt::Write as _;
+
+    let listen_port = bind_addr.port();
+    let tls_enabled = state.is_tls_enabled();
+    let trust_proxy = state.config.trust_proxy;
+    let max_sessions = state.config.max_sessions;
+    let pubkey_hex = state.config.server_pubkey_hex.as_deref();
+    let udp_status = if state.udp_enabled() { " + KRP-UDP" } else { "" };
+    let sessions_label = if max_sessions == 0 {
+        "Unlimited".to_owned()
+    } else {
+        max_sessions.to_string()
+    };
+    let reverse_proxy_mode =
+        endpoints.proxy_tls || (endpoints.using_public_url && endpoints.external_port != listen_port);
+
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(out, "========================================================================");
+    let _ = writeln!(out, "  KuKu Relay v{} - Ready", relay_build_version());
+    let _ = writeln!(out, "========================================================================");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "  Status          : Running (Dual-Channel {}/{} + KRP-HTTP v1{udp_status})",
+        endpoints.ws_scheme.to_ascii_uppercase(),
+        endpoints.http_scheme.to_ascii_uppercase()
+    );
+    let _ = writeln!(
+        out,
+        "  Protocol        : v{PROTOCOL_VERSION} (End-to-End Encrypted X25519 + ChaCha20-Poly1305)"
+    );
+    if reverse_proxy_mode {
+        let _ = writeln!(
+            out,
+            "  Internal Listen / UDP STUN: {bind_addr}  (Backend HTTP/WS + UDP STUN only)"
+        );
+    } else {
+        let _ = writeln!(out, "  Listen Address  : {bind_addr}");
+    }
+    let _ = writeln!(out, "  Session Limit   : {sessions_label}");
+    if endpoints.proxy_tls {
+        let _ = writeln!(
+            out,
+            "  TLS Mode        : Terminated by reverse proxy (forward HTTPS/WSS -> backend :{listen_port})"
+        );
+    }
+    if !reverse_proxy_mode && !endpoints.using_public_url && endpoints.external_port != listen_port {
+        let _ = writeln!(out, "  NAT Port Map    : {} -> {bind_addr}", endpoints.host_port);
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "------------------------------------------------------------------------");
+    if reverse_proxy_mode {
+        let _ = writeln!(out, "  Client Configuration (Public Reverse Proxy Entry)");
+    } else {
+        let _ = writeln!(out, "  Client Configuration");
+    }
+    let _ = writeln!(out, "------------------------------------------------------------------------");
+    let _ = writeln!(out);
+    if reverse_proxy_mode {
+        let ws_label = format!("Public {} URL", endpoints.ws_scheme.to_ascii_uppercase());
+        let http_label = format!("Public {} URL", endpoints.http_scheme.to_ascii_uppercase());
+        let _ = writeln!(out, "  {ws_label:<16}: {}", endpoints.ws_url);
+        let _ = writeln!(
+            out,
+            "  {http_label:<16}: {}  (Web Remote HTTPS Tunnel Mode)",
+            endpoints.http_url
+        );
+    } else {
+        let _ = writeln!(out, "  WS/WSS URL      : {}", endpoints.ws_url);
+        let _ = writeln!(
+            out,
+            "  HTTP/HTTPS URL  : {}  (Web Remote HTTPS Tunnel Mode)",
+            endpoints.http_url
+        );
+        let _ = writeln!(out, "  Host:Port       : {}", endpoints.host_port);
+    }
+    if let Some(pk) = pubkey_hex {
+        let _ = writeln!(out, "  Public Key      : {pk}");
+    }
+    let _ = writeln!(out);
+    if let Some(key) = visible_key {
+        let code = build_relay_quick_import_code(None, &endpoints.ws_url, key, pubkey_hex);
+        let _ = writeln!(out, "  Access Key      : {key}");
+        let _ = writeln!(out, "  Import Code     : {code}");
+        let _ = writeln!(out, "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)");
+    } else {
+        let _ = writeln!(out, "  Credentials     : hidden (non-interactive output)");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "  Health Check    : {}", endpoints.health_url);
+    if reverse_proxy_mode && endpoints.used_local_ip_fallback {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  TIP             : Set RELAY_PUBLIC_IP=<domain> or RELAY_PUBLIC_URL=wss://<domain> so logs & Import Code use your public domain"
+        );
+    } else if trust_proxy && !tls_enabled && !endpoints.proxy_tls && !endpoints.using_public_url {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  Reverse Proxy   : Behind Traefik/Caddy/Nginx TLS? Set RELAY_PROXY_TLS=true (with RELAY_PUBLIC_IP=<domain>) or RELAY_PUBLIC_URL=wss://<domain>"
+        );
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "========================================================================");
+    let _ = writeln!(out);
+    out
 }
 
 fn print_startup_banner(
@@ -385,72 +514,7 @@ fn print_startup_banner(
     visible_key: Option<&str>,
     state: &RelayState,
 ) {
-    let tls_enabled = state.is_tls_enabled();
-    let trust_proxy = state.config.trust_proxy;
-    let max_sessions = state.config.max_sessions;
-    let pubkey_hex = state.config.server_pubkey_hex.as_deref();
-    let udp_status = if state.udp_enabled() { " + KRP-UDP" } else { "" };
-    let listen_port = bind_addr.port();
-    let sessions_label = if max_sessions == 0 {
-        "Unlimited".to_owned()
-    } else {
-        max_sessions.to_string()
-    };
-
-    println!();
-    println!("========================================================================");
-    println!("  KuKu Relay v{} - Ready", relay_build_version());
-    println!("========================================================================");
-    println!();
-    println!(
-        "  Status          : Running (Dual-Channel {}/{} + KRP-HTTP v1{udp_status})",
-        endpoints.ws_scheme.to_ascii_uppercase(),
-        endpoints.http_scheme.to_ascii_uppercase()
-    );
-    println!("  Protocol        : v{PROTOCOL_VERSION} (End-to-End Encrypted X25519 + ChaCha20-Poly1305)");
-    println!("  Listen Address  : {bind_addr}");
-    println!("  Session Limit   : {sessions_label}");
-    if endpoints.proxy_tls {
-        println!(
-            "  TLS Mode        : Terminated by reverse proxy (backend HTTP/WS on :{listen_port})"
-        );
-    }
-    if !endpoints.using_public_url && endpoints.external_port != listen_port {
-        println!("  NAT Port Map    : {} -> {bind_addr}", endpoints.host_port);
-    }
-    println!();
-    println!("------------------------------------------------------------------------");
-    println!("  Client Configuration");
-    println!("------------------------------------------------------------------------");
-    println!();
-    println!("  WS/WSS URL      : {}", endpoints.ws_url);
-    println!(
-        "  HTTP/HTTPS URL  : {}  (Web Remote HTTPS Tunnel Mode)",
-        endpoints.http_url
-    );
-    println!("  Host:Port       : {}", endpoints.host_port);
-    if let Some(pk) = pubkey_hex {
-        println!("  Public Key      : {pk}");
-    }
-    if let Some(key) = visible_key {
-        let import_code = build_relay_quick_import_code(None, &endpoints.ws_url, key, pubkey_hex);
-        println!("  Access Key      : {key}");
-        println!("  Import Code     : {import_code}");
-        println!("                    (Copy & paste directly into KuKu Remote -> Import Relay Code)");
-    } else {
-        println!("  Credentials     : hidden (non-interactive output)");
-    }
-    println!();
-    println!("  Health Check    : {}", endpoints.health_url);
-    if trust_proxy && !tls_enabled && !endpoints.proxy_tls && !endpoints.using_public_url {
-        println!();
-        println!(
-            "  Reverse Proxy   : Behind Traefik/Caddy/Nginx TLS? Set RELAY_PUBLIC_URL=wss://<domain>"
-        );
-    }
-    println!();
-    println!("========================================================================");
-    println!();
+    print!("{}", format_startup_banner(bind_addr, endpoints, visible_key, state));
 }
 
 fn print_contributed_startup_banner(
@@ -487,10 +551,17 @@ fn print_contributed_startup_banner(
     println!("  Mode            : Open-Source Community Contributed Node");
     println!("  Auto-Update     : {auto_update_label}");
     println!("  Node ID         : {}", contrib.node_id);
-    println!(
-        "  Listen Address  : {bind_addr} (Public: {})",
-        endpoints.host_port
-    );
+    let reverse_proxy_mode =
+        endpoints.proxy_tls || (endpoints.using_public_url && endpoints.external_port != bind_addr.port());
+    if reverse_proxy_mode {
+        println!("  Internal Listen / UDP STUN: {bind_addr}  (Backend HTTP/WS + UDP STUN only)");
+        println!("  Public Entry    : {}", endpoints.ws_url);
+    } else {
+        println!(
+            "  Listen Address  : {bind_addr} (Public: {})",
+            endpoints.host_port
+        );
+    }
     println!(
         "  HTTPS / Web     : {}",
         if tls_enabled {
@@ -557,7 +628,7 @@ async fn main() {
             "Usage: kuku-relay [OPTIONS]\n\n\
              Options:\n  \
                --port, -p <PORT>        TCP/UDP listen port (or RELAY_PORT; default: random 10000-50000)\n  \
-               --public-port <PORT>     External NAT mapped port shown in Server URL (or RELAY_PUBLIC_PORT)\n  \
+               --public-port <PORT>     External NAT/proxy port shown in Server URL (or RELAY_PUBLIC_PORT; defaults to 443 when --proxy-tls is set, else listen port)\n  \
                --bind <HOST:PORT>       Explicit bind address (overrides --port)\n  \
                --key, --access-key, -k  Shared Access Key >= 8 chars (Private Self-Hosted Mode)\n  \
                --self-hosted            Force Private Self-Hosted Mode (or RELAY_MODE=self-hosted; ignores contributed state)\n  \
@@ -568,7 +639,7 @@ async fn main() {
                --no-auto-update         Lock auto-update OFF locally (ignores Cloud heartbeat auto-update toggle)\n  \
                --public-ip <HOST>       Public IP or domain displayed in connection summary (or RELAY_PUBLIC_IP)\n  \
                --public-url <URL>       Public ws:// or wss:// URL shown in banner & Import Code behind TLS proxies (or RELAY_PUBLIC_URL)\n  \
-               --proxy-tls              Indicate TLS is terminated by a reverse proxy like Traefik/Caddy/Nginx (or RELAY_PROXY_TLS=true)\n  \
+               --proxy-tls              Indicate TLS is terminated by a reverse proxy like Traefik/Caddy/Nginx (or RELAY_PROXY_TLS=true; defaults external port to 443)\n  \
                --pubkey <HEX>           Optional 64-hex Ed25519 public key fingerprint (or KUKU_RELAY_PUBKEY)\n  \
                --max-sessions <N>       Optional concurrent session ceiling (0 = unlimited, default: 0)\n  \
                --max-connections <N>    Maximum live TCP sockets including upgraded WS (default: 0 = unlimited)\n  \
@@ -748,7 +819,9 @@ async fn main() {
 
     let public_url_override = cli_flag(&args, "--public-url")
         .map(str::to_owned)
-        .or_else(|| non_empty_env("RELAY_PUBLIC_URL"));
+        .or_else(|| non_empty_env("RELAY_PUBLIC_URL"))
+        // 内置 Caddy 的 WSS 域名由独立管理入口校验，不改变后端 TCP/UDP 监听端口。
+        .or_else(|| non_empty_env("KUKU_RELAY_DOMAIN").map(|domain| format!("wss://{domain}")));
 
     let public_ip = cli_flag(&args, "--public-ip")
         .map(str::to_owned)
@@ -1214,6 +1287,38 @@ mod tests {
         assert!(ep.using_public_url);
         assert!(ep.proxy_tls);
 
+        // RELAY_PUBLIC_URL=https://relay.example.com takes highest priority even when public_port=17690
+        let ep_https = resolve_public_endpoints(
+            17690,
+            "172.18.0.2",
+            Some(17690),
+            Some("https://relay.example.com"),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ep_https.ws_url, "wss://relay.example.com");
+        assert_eq!(ep_https.http_url, "https://relay.example.com");
+        assert_eq!(ep_https.health_url, "https://relay.example.com/healthz");
+        assert_eq!(ep_https.external_port, 443);
+        assert!(ep_https.using_public_url);
+        assert!(ep_https.proxy_tls);
+
+        // Explicit default :443 in RELAY_PUBLIC_URL is normalized away
+        let ep_443 = resolve_public_endpoints(
+            17690,
+            "",
+            None,
+            Some("HTTPS://relay.example.com:443/"),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ep_443.ws_url, "wss://relay.example.com");
+        assert_eq!(ep_443.http_url, "https://relay.example.com");
+        assert_eq!(ep_443.health_url, "https://relay.example.com/healthz");
+        assert_eq!(ep_443.external_port, 443);
+
         // https:// alias normalizes WS URL to wss:// and keeps custom port
         let ep_custom = resolve_public_endpoints(
             17690,
@@ -1229,21 +1334,67 @@ mod tests {
         assert_eq!(ep_custom.health_url, "https://relay.example.com:8443/healthz");
         assert_eq!(ep_custom.external_port, 8443);
 
-        // RELAY_PROXY_TLS=true without RELAY_PUBLIC_URL omits default :443
-        let ep_proxy = resolve_public_endpoints(
+        // RELAY_PROXY_TLS=true + domain + unset/0 RELAY_PUBLIC_PORT defaults to 443 (never :17690)
+        for port_opt in [None, Some(0)] {
+            let ep_proxy_default = resolve_public_endpoints(
+                17690,
+                "relay.example.com",
+                port_opt,
+                None,
+                false,
+                true,
+            )
+            .unwrap();
+            assert_eq!(ep_proxy_default.ws_url, "wss://relay.example.com");
+            assert_eq!(ep_proxy_default.http_url, "https://relay.example.com");
+            assert_eq!(ep_proxy_default.health_url, "https://relay.example.com/healthz");
+            assert_eq!(ep_proxy_default.external_port, 443);
+            assert!(ep_proxy_default.proxy_tls);
+            assert!(!ep_proxy_default.using_public_url);
+            assert!(!ep_proxy_default.used_local_ip_fallback);
+            let import_code = build_relay_quick_import_code(
+                None,
+                &ep_proxy_default.ws_url,
+                "kuku_test_key_1234",
+                None,
+            );
+            assert!(import_code.starts_with("kuku-relay://v1/"));
+        }
+
+        // RELAY_PROXY_TLS=true with explicit custom port keeps that port
+        let ep_proxy_custom = resolve_public_endpoints(
             17690,
             "relay.example.com",
-            Some(443),
+            Some(8443),
             None,
             false,
             true,
         )
         .unwrap();
-        assert_eq!(ep_proxy.ws_url, "wss://relay.example.com");
-        assert_eq!(ep_proxy.http_url, "https://relay.example.com");
-        assert_eq!(ep_proxy.health_url, "https://relay.example.com/healthz");
-        assert_eq!(ep_proxy.host_port, "relay.example.com:443");
-        assert!(ep_proxy.proxy_tls);
+        assert_eq!(ep_proxy_custom.ws_url, "wss://relay.example.com:8443");
+        assert_eq!(ep_proxy_custom.http_url, "https://relay.example.com:8443");
+        assert_eq!(ep_proxy_custom.health_url, "https://relay.example.com:8443/healthz");
+        assert_eq!(ep_proxy_custom.external_port, 8443);
+
+        // Direct mode (no reverse proxy, no TLS) stays 100% backward compatible with :17690
+        let ep_direct = resolve_public_endpoints(
+            17690,
+            "203.0.113.10",
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ep_direct.ws_scheme, "ws");
+        assert_eq!(ep_direct.http_scheme, "http");
+        assert_eq!(ep_direct.ws_url, "ws://203.0.113.10:17690");
+        assert_eq!(ep_direct.http_url, "http://203.0.113.10:17690");
+        assert_eq!(ep_direct.health_url, "http://203.0.113.10:17690/healthz");
+        assert_eq!(ep_direct.host_port, "203.0.113.10:17690");
+        assert_eq!(ep_direct.external_port, 17690);
+        assert!(!ep_direct.proxy_tls);
+        assert!(!ep_direct.using_public_url);
 
         // Invalid IPv6 / missing scheme are rejected loudly
         assert!(
@@ -1277,5 +1428,69 @@ mod tests {
                 .unwrap_err();
             assert!(!error.contains("private-value"));
         }
+    }
+
+    #[test]
+    fn public_host_formats_ipv6_and_omits_standard_ports() {
+        for host in ["2001:db8::1", "[2001:db8::1]"] {
+            let ep = resolve_public_endpoints(17690, host, None, None, false, true).unwrap();
+            assert_eq!(ep.ws_url, "wss://[2001:db8::1]");
+            assert_eq!(ep.health_url, "https://[2001:db8::1]/healthz");
+        }
+    }
+
+    #[test]
+    fn startup_banner_distinguishes_reverse_proxy_entry_from_internal_listen() {
+        let bind_addr: SocketAddr = "0.0.0.0:17690".parse().unwrap();
+        let ep_proxy = resolve_public_endpoints(
+            17690,
+            "relay.example.com",
+            None,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        let state = RelayState::new(RelayConfig {
+            access_key: Some("kuku_test_key_1234".into()),
+            trust_proxy: true,
+            ..Default::default()
+        });
+        let proxy_banner = format_startup_banner(
+            bind_addr,
+            &ep_proxy,
+            None,
+            &state,
+        );
+        assert!(proxy_banner.contains("Internal Listen / UDP STUN: 0.0.0.0:17690"));
+        assert!(proxy_banner.contains("Public WSS URL  : wss://relay.example.com"));
+        assert!(proxy_banner.contains("Public HTTPS URL: https://relay.example.com"));
+        assert!(proxy_banner.contains("Health Check    : https://relay.example.com/healthz"));
+        assert!(!proxy_banner.contains("wss://relay.example.com:17690"));
+        assert!(!proxy_banner.contains("https://relay.example.com:17690"));
+        assert!(!proxy_banner.contains("NAT Port Map"));
+        assert!(!proxy_banner.contains("kuku_test_key_1234"));
+        assert!(!proxy_banner.contains("kuku-relay://"));
+        assert!(!proxy_banner.contains("KRP-UDP"));
+
+        let ep_direct = resolve_public_endpoints(
+            17690,
+            "203.0.113.10",
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let direct_banner = format_startup_banner(
+            bind_addr,
+            &ep_direct,
+            Some("kuku_test_key_1234"),
+            &state,
+        );
+        assert!(direct_banner.contains("Import Code     : kuku-relay://"));
+        assert!(direct_banner.contains("Listen Address  : 0.0.0.0:17690"));
+        assert!(direct_banner.contains("WS/WSS URL      : ws://203.0.113.10:17690"));
+        assert!(direct_banner.contains("Health Check    : http://203.0.113.10:17690/healthz"));
     }
 }

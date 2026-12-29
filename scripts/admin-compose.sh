@@ -55,7 +55,7 @@ try:
         require(20 <= len(base64.b32decode(otp + "=" * (-len(otp) % 8))) <= 64, "Invalid TOTP length.")
     mode, bind = env["KUKU_ADMIN_MODE"], env["KUKU_ADMIN_BIND"]
     require(mode in ("domain", "ip", "ssh"), "Choose KUKU_ADMIN_MODE=domain, ip or ssh.")
-    ports = (env["KUKU_ADMIN_PORT"], env["RELAY_PUBLIC_PORT"])
+    ports = (env["KUKU_ADMIN_PORT"], env["RELAY_PUBLIC_PORT"] or env["RELAY_PORT"])
     require(all(re.fullmatch("[1-9][0-9]{0,4}", p) and int(p) <= 65535 for p in ports)
             and ports[0] != ports[1] and ports[1] == env["RELAY_PORT"], "Invalid or conflicting ports.")
     host, relay = env["KUKU_ADMIN_DOMAIN"], env["KUKU_RELAY_DOMAIN"]
