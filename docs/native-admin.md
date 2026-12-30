@@ -1,5 +1,7 @@
 # VPS 原生管理面板
 
+使用 Docker 的用户请先按 [Docker 部署指南](docker.md) 选择模式；需要 [环境变量模板](../.env.docker.example) 时仅供新装复制。
+
 Docker 和原生二进制共用内置面板，仅支持 `self-hosted`。每台 VPS 独立管理；
 与 Cloudflare Worker 的账号、密钥、审计记录互不同步。默认不开启管理。
 

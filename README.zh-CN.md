@@ -7,6 +7,8 @@
 
 [English](./README.md) | **简体中文**
 
+**VPS 部署**：[Docker 分步指南](docs/docker.md) · [配置模板](.env.docker.example) · [从官方版迁移](docs/docker.md#从官方镜像迁移) · [Caddy 自动 HTTPS/WSS](docs/docker.md#域名和-caddy) · [升级和回滚](docs/docker.md#升级和回滚)
+
 [![一键部署到 Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/youfak/kuku-relay/tree/main/cloudflare)
 
 **免 VPS、免命令行**：点击上方按钮，在部署页面设置并保存 `KUKU_RELAY_KEY`。部署成功后，打开自己的 `https://…workers.dev/` 首页，输入相同密钥，生成并复制导入码。
@@ -97,6 +99,24 @@ kuku-relay --port 17690
 
 ## Docker / GHCR（VPS）
 
+**新装先准备配置，已有节点请跳到[迁移步骤](docs/docker.md#从官方镜像迁移)。**
+只在全新目录执行下列命令。用编辑器设置独立的 `KUKU_RELAY_KEY`；不要把真实密钥写进示例或提交到 Git。
+
+```bash
+git clone https://github.com/youfak/kuku-relay.git &&
+cd kuku-relay &&
+(umask 077; set -C; test ! -e .env && test ! -L .env && cat .env.docker.example > .env)
+```
+
+| 你的场景 | 选择哪种部署 | 启动及升级入口 |
+|---|---|---|
+| 只做中继，已有 TLS 或反向代理 | [普通 Compose](docs/docker.md#普通-compose) | `bash scripts/docker-manage.sh update` |
+| 没有域名，通过 SSH 管理 | [ssh](docs/docker.md#ssh-隧道) | `bash scripts/admin-compose.sh up` |
+| IP 证书 + 管理员出口白名单 | [ip](docs/docker.md#ip-直连) | `bash scripts/admin-compose.sh up` |
+| 域名自动签发、续签和可选 WSS | [domain](docs/docker.md#域名和-caddy) | `bash scripts/admin-compose.sh up` |
+
+独立模式先执行下文的拉取和检查步骤。**不要混用两套命令**。完成后看[验收与排障](docs/docker.md#验收)。
+
 **镜像：** `ghcr.io/youfak/kuku-relay:latest`，支持 `linux/amd64` 和 `linux/arm64`。独立的 [Docker · GHCR 工作流](https://github.com/youfak/kuku-relay/actions/workflows/docker.yml) 在 `youfak/kuku-relay` 推送 `main`、上游同步合入新提交后触发，也可手动选择 **Run workflow → main**。通过 Rust 测试后，两种架构分别在原生 Runner 构建，检查版本、非 root 用户、数据卷写入和健康状态。多架构清单验证通过且提交仍为主分支最新版本，才更新发布标签。此流程不依赖 macOS，也不会自动重启 VPS 上的容器。
 
 - 标签：`latest`、`v<四段版本号>`、`sha-<完整 40 位提交 SHA>`。同版本再次构建时标签可能变化。要锁定镜像，请从工作流摘要复制多架构清单摘要，在 `.env` 中设置 `KUKU_RELAY_IMAGE=ghcr.io/youfak/kuku-relay@sha256:<64 位十六进制摘要>`。
@@ -141,7 +161,7 @@ docker compose exec -T kuku-relay /opt/kuku-relay/bin/kuku-relay --version
 
 **不使用 Compose**：通过环境变量提供 `KUKU_RELAY_KEY`，运行 `bash scripts/docker-start.sh --pull`。从本地源码构建需显式指定 `--build`。替换已有独立容器时必须加 `--upgrade` 并重新传入原有全部设置，不要与 Compose 混用。
 
-> **原生 TLS 与证书自动热重载**：如需直接由 `kuku-relay` 启用 `wss://`（无需额外反代），只需将域名证书放入宿主机目录（支持 `fullchain.pem + privkey.pem`、`cert.pem + key.pem`、`tls.crt + tls.key` 等），并在 `docker-compose.yml` 取消 `- ./certs:/certs:ro` 与 `RELAY_TLS_CERT_DIR: "/certs"` 注释（或执行 `docker-start.sh --tls-cert-dir /etc/letsencrypt/live/<域名>`）。`kuku-relay` 会每 30 秒自动检测证书变更并零中断热更新，无需重启容器！
+> **原生 TLS 与证书自动热重载**：如需直接由 `kuku-relay` 启用 `wss://`（无需额外反代），只需将域名证书放入宿主机目录（支持 `fullchain.pem + privkey.pem`、`cert.pem + key.pem`、`tls.crt + tls.key` 等），并在 `docker-compose.yml` 取消 `- ./certs:/certs:ro` 与 `RELAY_TLS_CERT_DIR: "/certs"` 注释（或执行 `docker-start.sh --tls-cert-dir /etc/kuku-relay/certs`）。`kuku-relay` 会每 30 秒自动检测证书变更并热更新，无需重启容器。证书链接必须在容器内可解析；仅挂载 Let’s Encrypt 的 live 子目录可能造成断链。
 >
 > **Traefik 自动 TLS 反代部署**：若使用 Traefik 在前置层终结 HTTPS/WSS，请务必将路由规则设置为根域名 ``Host(`relay.example.com`)``（**切勿**限制为 ``Path(`/healthz`)``，否则 `/v1/relay/{id}` WebSocket 升级与 `/v1/self-hosted/*` 接口会返回 404）；后端服务协议使用明文 `http`、端口 `17690`；同时设置 `RELAY_TRUST_PROXY=true` 与 `RELAY_PUBLIC_URL=wss://relay.example.com`（可选 `RELAY_PROXY_TLS=true`），保留 `17690/udp` 端口映射以维持内置 STUN/P2P 打洞能力，并在 KuKu 远程客户端中填写 **`wss://relay.example.com`**：
 >
@@ -245,9 +265,13 @@ sudo userdel kuku-relay 2>/dev/null || true
 | 参数 / 环境变量 | 说明 | 默认值 |
 |---|---|---|
 | `--port`, `-p` / `RELAY_PORT` | TCP 与 UDP 监听端口 | 随机空闲端口（`10000–50000`） |
-| `--public-port` / `RELAY_PUBLIC_PORT` | 启动信息中显示的公网 NAT 映射端口 | 与 `--port` 相同 |
+| `--public-port` / `RELAY_PUBLIC_PORT` | 公网端口；Compose 还用它映射宿主机 TCP/UDP | 未指定时直连按监听端口、TLS 反代按 443 公示；Compose 默认映射 17690 |
+| `KUKU_ADMIN_MODE` / `KUKU_ADMIN_PORT` | shared 共享中继监听；ssh、ip、domain 使用独立管理端口 | `shared` / 独立时 `17691` |
+| `KUKU_ADMIN_KEY` / `KUKU_ADMIN_TOTP_SECRET` | 独立管理密钥与可选的 TOTP 秘密；[配置步骤](docs/docker.md#登录与授权) | 空，默认关闭面板 |
+| `KUKU_ADMIN_DOMAIN` / `KUKU_RELAY_DOMAIN` | 内置 Caddy 的管理域名和可选中继域名，两者必须不同 | 仅 `domain` 模式 |
+| `KUKU_ADMIN_IP_ALLOWLIST` | 允许访问管理面的来源 IP 或 CIDR；逗号分隔 | ip 必填、domain 可选 |
 | `--bind <HOST:PORT>` | 显式指定监听地址 | `0.0.0.0:<port>` |
-| `--key`, `-k` / `KUKU_RELAY_KEY` | 私有自建模式共享访问密钥（`8..=256` 字符） | 自动生成 `kuku_<32位十六进制>` |
+| `--key`, `-k` / `KUKU_RELAY_KEY` | 私有自建模式共享访问密钥（`8..=256` 字符） | 交互运行可生成；Compose 必填 |
 | `--self-hosted` / `RELAY_MODE=self-hosted` | 强制以纯私有自建模式运行（严格忽略已保存的贡献状态文件及 `OFFICIAL_NODE_*` 环境变量） | 未配置贡献凭证时默认启用 |
 | `--enroll-token` / `KUKU_ENROLL_TOKEN` | 社区贡献节点一次性注册令牌（兼容别名 `KUKU_ENROLLMENT_TOKEN`） | 未设置（纯私有自建模式） |
 | `--cloud-url` / `KUKU_CLOUD_URL` | `--enroll-token` 注册目标 HTTPS 控制中心地址（兼容别名 `KUKU_CLOUD_BASE_URL`） | `https://control-remote.kukuvm.com` |

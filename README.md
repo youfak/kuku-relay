@@ -7,6 +7,8 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
+**VPS deployment:** [Docker / GHCR](#docker--ghcr-vps) · [Environment template](.env.docker.example) · [Docker deployment guide (中文)](docs/docker.md) · [Admin console](docs/native-admin.md)
+
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/youfak/kuku-relay/tree/main/cloudflare)
 
 **No VPS or CLI required.** Set and save `KUKU_RELAY_KEY` in the deployment form. Open your new `https://…workers.dev/` homepage and enter the same key to generate a private KuKu import code.
@@ -97,6 +99,25 @@ Copy the printed one-line **`Import Code`** (`kuku-relay://v1/...`) and paste it
 
 ## Docker / GHCR (VPS)
 
+**Fresh installs only.** If you already have a relay, follow the migration section below and keep the existing `.env`, Compose project name, port mappings and data volume.
+
+```bash
+git clone https://github.com/youfak/kuku-relay.git &&
+cd kuku-relay &&
+(umask 077; set -C; test ! -e .env && test ! -L .env && cat .env.docker.example > .env)
+```
+
+Edit `.env` locally. Set a private `KUKU_RELAY_KEY`; the template deliberately leaves keys empty. Use **one** deployment path:
+
+| Scenario | Mode | Deployment and upgrades |
+|---|---|---|
+| Relay only, native TLS or existing reverse proxy | `shared` | `bash scripts/docker-manage.sh update` |
+| Administration over SSH without a domain | `ssh` | `bash scripts/admin-compose.sh up` |
+| IP SAN certificate and source allowlist | `ip` | `bash scripts/admin-compose.sh up` |
+| Automatic HTTPS and optional WSS via Caddy | `domain` | `bash scripts/admin-compose.sh up` |
+
+Dedicated modes require the pull and preflight steps below. Do not use the base Compose upgrade command on a dedicated deployment.
+
 **Image:** `ghcr.io/youfak/kuku-relay:latest` for `linux/amd64` and `linux/arm64`. The independent [Docker · GHCR workflow](https://github.com/youfak/kuku-relay/actions/workflows/docker.yml) runs on pushes to `main`, after upstream sync merges new commits, or via **Run workflow → main** in `youfak/kuku-relay`. It tests Rust, builds on native runners, checks both images (version, non-root user, writable state and health), then verifies the multi-architecture index before promoting the current main revision. It does not wait for macOS or restart VPS containers.
 
 - Tags: `latest`, `v<four-part-version>` and `sha-<full 40-character commit>`. A rebuild can change a tag, including the same version. To pin an exact release, copy the index digest from the workflow summary into `.env` as `KUKU_RELAY_IMAGE=ghcr.io/youfak/kuku-relay@sha256:<64 hex digits>`.
@@ -141,7 +162,7 @@ docker compose exec -T kuku-relay /opt/kuku-relay/bin/kuku-relay --version
 
 **Without Compose:** provide `KUKU_RELAY_KEY` via the environment and run `bash scripts/docker-start.sh --pull`. Use `--build` explicitly for a local source build. Replacing an existing standalone container requires `--upgrade` and all original settings; never mix this with Compose management.
 
-> **Native TLS & Zero-Downtime Certificate Hot-Reload**: To enable `wss://` directly on `kuku-relay` without a reverse proxy, place your domain certificate & key in a directory (supports `fullchain.pem + privkey.pem`, `cert.pem + key.pem`, `tls.crt + tls.key`, etc.) and uncomment `- ./certs:/certs:ro` + `RELAY_TLS_CERT_DIR: "/certs"` in `docker-compose.yml` (or pass `--tls-cert-dir /etc/letsencrypt/live/<domain>` to `docker-start.sh` / `install.sh`). `kuku-relay` checks for certificate updates every 30s and hot-reloads without dropping active connections!
+> **Native TLS & Zero-Downtime Certificate Hot-Reload**: To enable `wss://` directly on `kuku-relay` without a reverse proxy, place your domain certificate & key in a directory (supports `fullchain.pem + privkey.pem`, `cert.pem + key.pem`, `tls.crt + tls.key`, etc.) and uncomment `- ./certs:/certs:ro` + `RELAY_TLS_CERT_DIR: "/certs"` in `docker-compose.yml` (or pass `--tls-cert-dir /etc/kuku-relay/certs` to `docker-start.sh` / `install.sh`). `kuku-relay` checks for certificate updates every 30s and hot-reloads without dropping active connections! Certificate symlinks must resolve inside the mount; mounting only the Let’s Encrypt live directory may leave dangling links.
 >
 > **Traefik Auto-TLS Reverse Proxy**: If Traefik terminates HTTPS/WSS in front of `kuku-relay`, route the **root** ``Host(`relay.example.com`)`` (do **NOT** restrict the rule to `/healthz`, or WebSocket relay routes `/v1/relay/{id}` and `/v1/self-hosted/*` will fail), point the Traefik backend service to plain `http` on port `17690`, set `RELAY_TRUST_PROXY=true` and `RELAY_PUBLIC_URL=wss://relay.example.com` (optional `RELAY_PROXY_TLS=true`), keep `17690/udp` published for STUN/P2P hole-punching, and enter **`wss://relay.example.com`** in KuKu Remote:
 >
@@ -246,9 +267,13 @@ sudo userdel kuku-relay 2>/dev/null || true
 | Option / Variable | Description | Default |
 |---|---|---|
 | `--port`, `-p` / `RELAY_PORT` | TCP & UDP listen port | Random free port (`10000–50000`) |
-| `--public-port` / `RELAY_PUBLIC_PORT` | External NAT port shown in `Server URL` | Same as `--port` |
+| `--public-port` / `RELAY_PUBLIC_PORT` | Advertised external port; Compose also uses it to publish host TCP/UDP | If omitted: listen port for direct, 443 for TLS proxy; Compose maps 17690 |
+| `KUKU_ADMIN_MODE` / `KUKU_ADMIN_PORT` | Share the relay listener or choose ssh, ip or domain | `shared`; dedicated port `17691` |
+| `KUKU_ADMIN_KEY` / `KUKU_ADMIN_TOTP_SECRET` | Independent admin credential and optional TOTP secret | Empty; console off |
+| `KUKU_ADMIN_DOMAIN` / `KUKU_RELAY_DOMAIN` | Separate Caddy admin and optional relay hostnames | `domain` only |
+| `KUKU_ADMIN_IP_ALLOWLIST` | Comma-separated admin source IPs or CIDRs | Mandatory for ip, optional for domain |
 | `--bind <HOST:PORT>` | Explicit bind address | `0.0.0.0:<port>` |
-| `--key`, `-k` / `KUKU_RELAY_KEY` | Shared Access Key (`8..=256` chars) in Private Self-Hosted Mode | Auto-generated `kuku_<32hex>` |
+| `--key`, `-k` / `KUKU_RELAY_KEY` | Shared Access Key (`8..=256` chars) in Private Self-Hosted Mode | May be generated interactively; required by Compose |
 | `--self-hosted` / `RELAY_MODE=self-hosted` | Force Private Self-Hosted Mode (ignores any saved contributed state or `OFFICIAL_NODE_*` env) | Enabled when no contributed config is active |
 | `--enroll-token` / `KUKU_ENROLL_TOKEN` | Single-use enrollment token to join Community Contributed Pool (alias: `KUKU_ENROLLMENT_TOKEN`) | Unset (Private Self-Hosted Mode) |
 | `--cloud-url` / `KUKU_CLOUD_URL` | HTTPS control plane URL used with `--enroll-token` (alias: `KUKU_CLOUD_BASE_URL`) | `https://control-remote.kukuvm.com` |
