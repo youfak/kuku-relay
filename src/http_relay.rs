@@ -1608,4 +1608,161 @@ mod tests {
         remove_http_tunnel_if_current(&mut tunnels, &key, &new);
         assert!(tunnels.is_empty());
     }
+
+    fn valid_e2ee_payload(tag: &[u8]) -> Vec<u8> {
+        // 0x7F = KRP E2EE sealed binary frame magic allowed by relay firewall
+        let mut out = vec![0x7Fu8];
+        out.extend_from_slice(tag);
+        out
+    }
+
+    #[test]
+    fn http_relay_token_verify_and_idle_expiry_guards() {
+        let hub = HttpRelayTunnelHub::new("secret-tunnel-token-99");
+        assert!(hub.verify_token("secret-tunnel-token-99"));
+        assert!(hub.verify_token("  secret-tunnel-token-99  "));
+        assert!(!hub.verify_token(""));
+        assert!(!hub.verify_token("wrong-token"));
+        assert!(!hub.verify_token(&"x".repeat(2049)));
+
+        let now = now_epoch_ms();
+        assert!(!hub.is_idle_expired(now));
+        assert!(hub.is_idle_expired(now + IDLE_TUNNEL_TIMEOUT_MS + 1));
+    }
+
+    #[test]
+    fn http_relay_decode_uplink_rejects_truncated_oversized_text_and_plaintext_frames() {
+        // Truncated header (< 13 bytes)
+        assert!(decode_uplink_frames(&Bytes::from_static(&[0x01, 0x00, 0x00])).is_err());
+
+        // Frame length > MAX_UPLINK_BATCH_BYTES (8 MiB)
+        let mut huge_hdr = Vec::with_capacity(FRAME_HEADER_LEN);
+        huge_hdr.push(KIND_BINARY);
+        huge_hdr.extend_from_slice(&1u64.to_le_bytes());
+        huge_hdr.extend_from_slice(&((MAX_UPLINK_BATCH_BYTES as u32) + 1).to_le_bytes());
+        assert!(decode_uplink_frames(&Bytes::from(huge_hdr)).is_err());
+
+        // Truncated payload
+        let mut trunc = Vec::new();
+        trunc.push(KIND_BINARY);
+        trunc.extend_from_slice(&1u64.to_le_bytes());
+        trunc.extend_from_slice(&10u32.to_le_bytes());
+        trunc.extend_from_slice(&[0xE2, 1, 2]);
+        assert!(decode_uplink_frames(&Bytes::from(trunc)).is_err());
+
+        // Plaintext KIND_TEXT MUST be hard-rejected on relay
+        let mut text_frame = Vec::new();
+        append_wire_frame(&mut text_frame, KIND_TEXT, 1, b"plaintext");
+        assert!(decode_uplink_frames(&Bytes::from(text_frame)).is_err());
+
+        // Non-E2EE binary frame (e.g. 0x01 cleartext magic) MUST be hard-rejected on relay
+        let mut clear_bin = Vec::new();
+        append_wire_frame(&mut clear_bin, KIND_BINARY, 1, b"\x01cleartext");
+        assert!(decode_uplink_frames(&Bytes::from(clear_bin)).is_err());
+
+        // Valid E2EE binary frame (0x7F) + keepalive + EOF decode cleanly
+        let mut wire = Vec::new();
+        append_wire_frame(&mut wire, KIND_KEEPALIVE, 0, &[]);
+        append_wire_frame(&mut wire, KIND_BINARY, 1, &valid_e2ee_payload(b"frame-1"));
+        append_wire_frame(&mut wire, KIND_EOF, 0, &[]);
+        let msgs = decode_uplink_frames(&Bytes::from(wire)).expect("decode valid wire");
+        assert_eq!(msgs.len(), 2);
+        assert!(matches!(&msgs[0], Message::Binary(b) if b.as_ref() == valid_e2ee_payload(b"frame-1").as_slice()));
+        assert!(matches!(&msgs[1], Message::Close(_)));
+    }
+
+    #[test]
+    fn http_relay_downlink_ack_rewind_and_20mib_backpressure_close() {
+        let hub = HttpRelayTunnelHub::new("tok-down");
+        hub.enqueue_downlink(KIND_BINARY, Bytes::from_static(b"f1")).unwrap();
+        hub.enqueue_downlink(KIND_BINARY, Bytes::from_static(b"f2")).unwrap();
+        hub.enqueue_downlink(KIND_BINARY, Bytes::from_static(b"f3")).unwrap();
+
+        // Poll delivers f1..f3 and advances poll_cursor_seq to 3, WITHOUT discarding unacked frames!
+        let (chunk1, eof1) = hub.poll_downlink_chunk(0, true, false).unwrap();
+        assert!(!eof1);
+        assert!(chunk1.is_some());
+
+        // Stream rotation / lost HTTP response: atomic ACK plus rewind replays ONLY frames seq 2..3 (zero loss, zero duplicate of seq 1)!
+        let (chunk2, _) = hub.poll_downlink_chunk(1, true, true).unwrap();
+        let bytes2 = chunk2.expect("replayed frames 2..3");
+        // Parse sequence numbers from replayed wire buffer: must be exactly [2, 3].
+        let mut pos = 0usize;
+        let mut seqs = Vec::new();
+        while pos + FRAME_HEADER_LEN <= bytes2.len() {
+            let seq = u64::from_le_bytes(bytes2[pos + 1..pos + 9].try_into().unwrap());
+            let len = u32::from_le_bytes(bytes2[pos + 9..pos + 13].try_into().unwrap()) as usize;
+            seqs.push(seq);
+            pos += FRAME_HEADER_LEN + len;
+        }
+        assert_eq!(seqs, vec![2, 3]);
+
+        // Ack remaining f2..f3 so buffer is empty, then verify exact 20 MiB backpressure cap.
+        hub.ack_downlink(3);
+        let five_mib = Bytes::from(vec![0x7Fu8; 5 * 1024 * 1024]);
+        for _ in 0..4 {
+            assert!(hub.enqueue_downlink(KIND_BINARY, five_mib.clone()).is_ok());
+        }
+        assert!(
+            hub.enqueue_downlink(KIND_BINARY, Bytes::from_static(b"overflow")).is_err(),
+            "exceeding 20 MiB unacked downlink cap must close tunnel"
+        );
+        assert!(hub.is_closed());
+    }
+
+    #[test]
+    fn http_relay_uplink_reorder_in_order_delivery_and_window_oom_caps() {
+        let hub = HttpRelayTunnelHub::new("tok-up");
+
+        // Reject sequence jump beyond MAX_REORDER_BATCH_WINDOW (64).
+        assert!(
+            hub.ingest_uplink_batch(
+                1 + MAX_REORDER_BATCH_WINDOW + 1,
+                vec![Message::Binary(Bytes::from_static(b"too-far"))],
+            )
+            .is_err()
+        );
+
+        // Out-of-order arrival: batch 3, then batch 2, then batch 1 -> delivered strictly as 1, 2, 3!
+        hub.ingest_uplink_batch(3, vec![Message::Binary(Bytes::from_static(b"b3"))])
+            .unwrap();
+        assert!(hub.try_recv_from_client().is_none(), "batch 3 must wait for 1 and 2");
+
+        hub.ingest_uplink_batch(2, vec![Message::Binary(Bytes::from_static(b"b2"))])
+            .unwrap();
+        assert!(hub.try_recv_from_client().is_none(), "batch 2 must wait for 1");
+
+        // Duplicate out-of-order batch 2 is ignored idempotently.
+        hub.ingest_uplink_batch(2, vec![Message::Binary(Bytes::from_static(b"b2-dup"))])
+            .unwrap();
+
+        hub.ingest_uplink_batch(1, vec![Message::Binary(Bytes::from_static(b"b1"))])
+            .unwrap();
+
+        let delivered: Vec<Vec<u8>> = (0..3)
+            .map(|_| match hub.try_recv_from_client().unwrap() {
+                Message::Binary(b) => b.to_vec(),
+                other => panic!("unexpected msg: {other:?}"),
+            })
+            .collect();
+        assert_eq!(delivered, vec![b"b1".to_vec(), b"b2".to_vec(), b"b3".to_vec()]);
+        assert!(hub.try_recv_from_client().is_none());
+
+        // Old duplicate batch_seq < expected_batch_seq is safely dropped.
+        hub.ingest_uplink_batch(1, vec![Message::Binary(Bytes::from_static(b"stale"))])
+            .unwrap();
+        assert!(hub.try_recv_from_client().is_none());
+
+        // Reorder pending buffer > 16 MiB is rejected instead of OOMing.
+        let five_mib = Bytes::from(vec![0xE2u8; 5 * 1024 * 1024]);
+        for seq in 5..=7u64 {
+            hub.ingest_uplink_batch(seq, vec![Message::Binary(five_mib.clone())])
+                .unwrap();
+        }
+        assert!(
+            hub.ingest_uplink_batch(8, vec![Message::Binary(five_mib)])
+                .is_err(),
+            "exceeding 16 MiB uplink reorder buffer must be rejected"
+        );
+    }
 }

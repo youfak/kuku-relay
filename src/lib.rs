@@ -5091,6 +5091,157 @@ fn host_join_timeout_close_frame() -> axum::extract::ws::CloseFrame {
     }
 }
 
+fn host_standby_rotation_close_frame() -> axum::extract::ws::CloseFrame {
+    axum::extract::ws::CloseFrame {
+        code: 1000,
+        reason: "standby_rotation".into(),
+    }
+}
+
+const HOST_STANDBY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+
+async fn wait_host_ws_for_controller_join(
+    mut ws: Box<WebSocket>,
+    mut early: VecDeque<Message>,
+    mut rx: oneshot::Receiver<PendingPeerBundle>,
+    deadline: tokio::time::Instant,
+) -> Option<(PendingPeerBundle, RelayEndpoint)> {
+    let mut early_bytes: usize = early
+        .iter()
+        .map(|m| match m {
+            Message::Binary(b) => b.len(),
+            Message::Text(t) => t.len(),
+            _ => 0,
+        })
+        .sum();
+    let mut keepalive_iv = tokio::time::interval(HOST_STANDBY_KEEPALIVE_INTERVAL);
+    keepalive_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive_iv.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut rx => {
+                return match res {
+                    Ok(ctrl_bundle) => {
+                        let ready_host_ws = if early.is_empty() {
+                            RelayEndpoint::Ws(ws)
+                        } else {
+                            RelayEndpoint::PreReadWs { early, ws }
+                        };
+                        Some((ctrl_bundle, ready_host_ws))
+                    }
+                    Err(_) => None,
+                };
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                drop(rx);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    ws.send(Message::Close(Some(host_standby_rotation_close_frame()))),
+                )
+                .await;
+                return None;
+            }
+            _ = keepalive_iv.tick() => {
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        ws.send(Message::Ping(bytes::Bytes::new())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    return None;
+                }
+            }
+            maybe_msg = ws.recv() => {
+                match maybe_msg {
+                    Some(Ok(Message::Binary(b))) => {
+                        if is_forbidden_non_full_krp_frame(&b) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                ws.send(Message::Close(Some(non_full_e2ee_close_frame()))),
+                            )
+                            .await;
+                            return None;
+                        }
+                        early_bytes = early_bytes.saturating_add(b.len());
+                        if early.len() >= 16 || early_bytes > 64 * 1024 {
+                            return None;
+                        }
+                        early.push_back(Message::Binary(b));
+                    }
+                    Some(Ok(Message::Text(_))) => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            ws.send(Message::Close(Some(non_full_e2ee_close_frame()))),
+                        )
+                        .await;
+                        return None;
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(2),
+                                ws.send(Message::Pong(p)),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            return None;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn wait_host_for_controller_join(
+    socket: RelayEndpoint,
+    mut rx: oneshot::Receiver<PendingPeerBundle>,
+    wait_timeout: Duration,
+) -> Option<(PendingPeerBundle, RelayEndpoint)> {
+    let deadline = tokio::time::Instant::now() + wait_timeout;
+    match socket {
+        RelayEndpoint::Ws(ws) => {
+            wait_host_ws_for_controller_join(ws, VecDeque::new(), rx, deadline).await
+        }
+        RelayEndpoint::PreReadWs { early, ws } => {
+            wait_host_ws_for_controller_join(ws, early, rx, deadline).await
+        }
+        RelayEndpoint::Http(hub) => {
+            let mut check_iv = tokio::time::interval(Duration::from_millis(200));
+            check_iv.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut rx => {
+                        return match res {
+                            Ok(ctrl_bundle) => Some((ctrl_bundle, RelayEndpoint::Http(hub))),
+                            Err(_) => None,
+                        };
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        drop(rx);
+                        hub.mark_peer_closed();
+                        return None;
+                    }
+                    _ = check_iv.tick() => {
+                        if hub.is_closed() {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn wait_controller_for_host_join(
     socket: RelayEndpoint,
     mut rx: oneshot::Receiver<PendingPeerBundle>,
@@ -5313,6 +5464,7 @@ async fn handle_relay_pair_with_timeouts(
             if let Some((ctrl_sock, ctrl_tok, ctrl_grant, ctrl_kbps)) = sock_opt {
                 let (tx, rx) = oneshot::channel();
                 let q = guard.entry(session_id.clone()).or_default();
+                q.retain(PendingSession::is_live);
                 if q.len() >= 32 {
                     if let RelayEndpoint::Http(ref hub) = ctrl_sock {
                         hub.mark_peer_closed();
@@ -5411,6 +5563,7 @@ async fn handle_relay_pair_with_timeouts(
             if let Some((host_sock, host_tok, host_grant, host_kbps)) = host_opt {
                 let (tx, rx) = oneshot::channel();
                 let q = guard.entry(session_id.clone()).or_default();
+                q.retain(PendingSession::is_live);
                 if q.len() >= 32 {
                     if let RelayEndpoint::Http(ref hub) = host_sock {
                         hub.mark_peer_closed();
@@ -5426,27 +5579,32 @@ async fn handle_relay_pair_with_timeouts(
                     created_at_ms: now,
                 });
                 drop(guard);
+                // 等待控制端时同时处理心跳、提前到达的帧和设备撤权。
+                let http = match &host_sock {
+                    RelayEndpoint::Http(hub) => Some(hub.clone()),
+                    _ => None,
+                };
                 let joined = tokio::select! {
+                    biased;
                     _ = host_tok.cancelled() => None,
-                    result = tokio::time::timeout(host_wait_timeout, rx) => result.ok().and_then(Result::ok),
+                    result = wait_host_for_controller_join(host_sock, rx, host_wait_timeout) => result,
                 };
-                let res = match joined {
-                    Some((ctrl_ws, ctrl_tok, ctrl_grant, ctrl_kbps, bridge_lease)) => Some((
-                        host_sock,
-                        ctrl_ws,
-                        host_tok,
-                        ctrl_tok,
-                        host_grant.max(ctrl_grant),
-                        merge_ticket_max_kbps(host_kbps, ctrl_kbps),
-                        bridge_lease,
-                    )),
-                    _ => {
-                        if let RelayEndpoint::Http(ref hub) = host_sock {
-                            hub.mark_peer_closed();
-                        }
-                        None
-                    }
-                };
+                if joined.is_none() && let Some(hub) = http {
+                    hub.mark_peer_closed();
+                }
+                let res = joined.map(
+                    |((ctrl_ws, ctrl_tok, ctrl_grant, ctrl_kbps, bridge_lease), ready_host_ws)| {
+                        (
+                            ready_host_ws,
+                            ctrl_ws,
+                            host_tok,
+                            ctrl_tok,
+                            host_grant.max(ctrl_grant),
+                            merge_ticket_max_kbps(host_kbps, ctrl_kbps),
+                            bridge_lease,
+                        )
+                    },
+                );
                 if res.is_none() {
                     state
                         .cleanup_unpaired_waiter(&session_id, &base_sid_owned, is_media_lane_early)
@@ -9717,6 +9875,133 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         drop(prim_host);
         drop(media_ctrl);
         drop(media_host);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dead_standby_host_is_evicted_immediately_and_controller_pairs_with_live_host_on_first_try()
+    {
+        let secret = "dead-standby-evict-key";
+        let state = RelayState::try_new(RelayConfig {
+            access_key: Some(secret.into()),
+            ..RelayConfig::default()
+        })
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let room = "standby-dead-host-room";
+        let sidx = hash_shard(room, SESSION_SHARDS);
+
+        // 1. Host #1 connects and waits in standby, then Host #2 joins behind it.
+        let (dead_host_ws, _) = ws_connect(
+            port,
+            &format!("/v1/relay/{room}?role=host&token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (mut live_host_ws, mut live_host_buf) = ws_connect(
+            port,
+            &format!("/v1/relay/{room}?role=host&token={secret}"),
+        )
+        .await
+        .unwrap();
+
+        let wait_two = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_two {
+            let len = state.session_shards[sidx]
+                .lock()
+                .await
+                .get(room)
+                .map_or(0, VecDeque::len);
+            if len == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state.session_shards[sidx]
+                .lock()
+                .await
+                .get(room)
+                .map_or(0, VecDeque::len),
+            2
+        );
+
+        // 2. Host #1 closes abruptly before any controller arrives -> dead slot MUST be evicted immediately!
+        drop(dead_host_ws);
+        let evict_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < evict_deadline {
+            let len = state.session_shards[sidx]
+                .lock()
+                .await
+                .get(room)
+                .map_or(0, VecDeque::len);
+            if len == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state.session_shards[sidx]
+                .lock()
+                .await
+                .get(room)
+                .map_or(0, VecDeque::len),
+            1,
+            "dead host #1 must be evicted immediately instead of lingering in CLOSE_WAIT"
+        );
+
+        // 3. Controller connects ONCE -> must pair directly with live Host #2 on the first try!
+        let (mut ctrl_ws, mut ctrl_buf) = ws_connect(
+            port,
+            &format!("/v1/relay/{room}?role=controller&token={secret}"),
+        )
+        .await
+        .unwrap();
+
+        let c2h = [0x7Eu8, 0x01, 0xAA, 0xBB, 0xCC, 0xDD];
+        ctrl_ws
+            .write_all(&encode_client_binary_frame(&c2h))
+            .await
+            .unwrap();
+        let mut tmp = [0u8; 64];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !live_host_buf.windows(c2h.len()).any(|w| w == c2h) {
+            let n = tokio::time::timeout(Duration::from_millis(300), live_host_ws.read(&mut tmp))
+                .await
+                .expect("live host #2 must receive controller handshake on first try")
+                .unwrap();
+            assert!(n > 0, "live host #2 must not EOF");
+            live_host_buf.extend_from_slice(&tmp[..n]);
+        }
+        assert!(live_host_buf.windows(c2h.len()).any(|w| w == c2h));
+
+        let h2c = [0x7Fu8, 0x02, 0x11, 0x22, 0x33, 0x44];
+        live_host_ws
+            .write_all(&encode_client_binary_frame(&h2c))
+            .await
+            .unwrap();
+        while Instant::now() < deadline && !ctrl_buf.windows(h2c.len()).any(|w| w == h2c) {
+            let n = tokio::time::timeout(Duration::from_millis(300), ctrl_ws.read(&mut tmp))
+                .await
+                .expect("controller must receive live host #2 reply on first try")
+                .unwrap();
+            assert!(n > 0, "controller must not EOF");
+            ctrl_buf.extend_from_slice(&tmp[..n]);
+        }
+        assert!(ctrl_buf.windows(h2c.len()).any(|w| w == h2c));
+
+        drop(ctrl_ws);
+        drop(live_host_ws);
         srv.abort();
     }
 }

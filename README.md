@@ -23,6 +23,8 @@ Use a matching build of [youfak/kuku-remote](https://github.com/youfak/kuku-remo
 
 **[Latest community release](https://github.com/youfak/kuku-relay/releases/latest):** Push to `main` or run [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) on `main` in `build` mode. Once Linux x64/ARM64, macOS Intel/Apple Silicon, Windows x64 and Cloudflare packages all pass verification, the workflow publishes `community-v<four-part-version>-r<run-number>` and `SHA256SUMS`. Artifacts are also retained for 14 days. Docker publishing is independent. Worker packages are not deployed by this job.
 
+**macOS recovery:** Each attempt uses one Mac for both architectures, uploading each verified binary separately. Missing builds retry on `macos-26-intel` → `macos-15-intel` → `macos-26`, then return to `macos-26-intel` once after a delay. Set the Actions variable `COMMUNITY_APPLE_RETRY_MINUTES` to 1–30 (default 10). Each round checks the current commit and unexpired artifacts; the release requires both architectures. This does not restart Docker builds or redeploy your VPS.
+
 [Sync upstream](https://github.com/youfak/kuku-relay/actions/workflows/sync-upstream.yml) checks `kukuvm/kuku-relay:main` every six hours or on demand. It skips unchanged revisions and stops on conflicts, downgrades or changes to GitHub automation. Successful merges trigger community builds and releases. Cloudflare Git deployments follow their own settings.
 
 The scripts and images below default to the `youfak/kuku-relay` community build, separate from [upstream releases](https://github.com/kukuvm/kuku-relay/releases/latest).

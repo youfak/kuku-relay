@@ -23,6 +23,8 @@
 
 **[下载最新社区版](https://github.com/youfak/kuku-relay/releases/latest)**：推送到 `main`，或在 [Actions → CI & Release](https://github.com/youfak/kuku-relay/actions/workflows/ci-release.yml) 手动运行 `main` 的 `build`。五个原生目标（Linux x64/ARM64、macOS Intel/Apple Silicon、Windows x64）及 Cloudflare Worker 全部构建并校验通过后，自动发布 `community-v<四段版本>-r<构建序号>` 和 `SHA256SUMS`。Actions 产物另保留 14 天。Docker 独立发布，Worker 包不会自动部署。
 
+**macOS 自动补包**：每轮只申请一台 Mac，两种架构分别校验、上传。依次尝试 `macos-26-intel` → `macos-15-intel` → `macos-26`；仍缺包时默认等待 10 分钟，再用 `macos-26-intel` 补跑一次。可通过仓库 Actions 变量 `COMMUNITY_APPLE_RETRY_MINUTES` 设置等待时间（1–30 分钟）。每轮检查当前提交和未过期产物，只构建缺少的架构。两种架构都通过验收才发布完整 Release；不影响独立 Docker 镜像构建，也不会重启 VPS。
+
 [Sync upstream](https://github.com/youfak/kuku-relay/actions/workflows/sync-upstream.yml) 每 6 小时检查一次 `kukuvm/kuku-relay:main`，也可手动运行。无新提交时不重复构建；合并冲突、版本倒退或上游修改 Actions 配置时停止。成功合并后触发社区构建与发布。已连接 Git 的 Cloudflare 项目按其部署设置独立触发。
 
 以下脚本和镜像默认使用 `youfak/kuku-relay` 社区版，与[上游发行版](https://github.com/kukuvm/kuku-relay/releases/latest)相互独立。

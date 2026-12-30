@@ -460,3 +460,45 @@ async fn busy_dedicated_port_does_not_fallback_to_shared() {
     .unwrap();
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
 }
+
+#[tokio::test]
+async fn revocation_closes_standby_hosts_before_any_controller_arrives() {
+    let state = state("");
+    let manager = state.admin.get().unwrap();
+    let grant = manager
+        .apply("issue".into(), json!({"label":"standby"}))
+        .await
+        .unwrap();
+    let token = grant["token"].as_str().unwrap();
+    let (port, _) = serve(state.clone()).await;
+    let path = format!("/v1/relay/ws-standby?role=host&token={token}");
+    let (mut socket, _) = ws_connect(port, &path).await.unwrap();
+    let hub = Arc::new(http_relay::HttpRelayTunnelHub::new(token));
+    let waiter = tokio::spawn(handle_relay_pair(
+        RelayEndpoint::Http(hub.clone()),
+        state.clone(),
+        "http-standby".into(),
+        "host".into(),
+        PeerAuth::reserve(&state, token.into()).unwrap(),
+        0,
+        0,
+    ));
+    timeout(Duration::from_secs(3), async {
+        while !has_live_pending_host_slot(&state, "ws-standby").await
+            || !has_live_pending_host_slot(&state, "http-standby").await
+        {
+            tokio::task::yield_now().await;
+        }
+        let _ = manager
+            .apply("revoke".into(), json!({"id":grant["id"]}))
+            .await
+            .unwrap();
+        waiter.await.unwrap();
+        assert!(hub.is_closed());
+        assert!(matches!(socket.read(&mut [0; 32]).await, Ok(0) | Err(_)));
+        assert!(!has_live_pending_host_slot(&state, "http-standby").await);
+        assert!(!has_live_pending_host_slot(&state, "ws-standby").await);
+    })
+    .await
+    .expect("standby hosts must close without waiting for the 90s timeout");
+}

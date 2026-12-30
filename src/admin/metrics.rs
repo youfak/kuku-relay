@@ -61,7 +61,10 @@ fn rate(old: u64, new: u64, elapsed: Duration) -> Option<u64> {
 fn cpu_percent(old: (u64, u64), new: (u64, u64)) -> Option<f64> {
     let process = new.0.checked_sub(old.0)?;
     let total = new.1.checked_sub(old.1)?;
-    (total > 0 && process <= total).then(|| 100.0 * process as f64 / total as f64)
+    if total == 0 || process > total {
+        return None;
+    }
+    Some(100.0 * process as f64 / total as f64)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -134,6 +137,8 @@ mod tests {
         assert_eq!(rate(1, 1, Duration::ZERO), None);
         assert_eq!(cpu_percent((10, 80), (15, 100)), Some(25.0));
         assert_eq!(cpu_percent((10, 80), (15, 80)), None);
+        assert_eq!(cpu_percent((10, 80), (10, 80)), None);
+        assert_eq!(cpu_percent((10, 80), (25, 90)), None);
         assert_eq!(cpu_percent((10, 80), (0, 90)), None);
     }
 }

@@ -1,0 +1,89 @@
+name: Relay macOS binaries
+
+on:
+  workflow_call:
+    inputs:
+      attempt: {required: true, type: number}
+    outputs:
+      needed:
+        value: ${{ jobs.inventory.outputs.needed }}
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    outputs:
+      label: ${{ steps.plan.outputs.label }}
+      version: ${{ steps.plan.outputs.version }}
+      needed: ${{ steps.plan.outputs.needed }}
+      arm64: ${{ steps.plan.outputs.arm64 }}
+      x86_64: ${{ steps.plan.outputs.x86_64 }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLE_ATTEMPT: ${{ inputs.attempt }}
+          COMMUNITY_APPLE_RETRY_MINUTES: ${{ vars.COMMUNITY_APPLE_RETRY_MINUTES }}
+        run: bash scripts/relay-apple.sh plan
+
+  build:
+    name: macOS (${{ needs.inventory.outputs.label }})
+    needs: inventory
+    if: needs.inventory.outputs.needed == 'true'
+    runs-on: ${{ needs.inventory.outputs.label }}
+    timeout-minutes: 105
+    continue-on-error: ${{ inputs.attempt < 4 }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - id: xcode
+        name: Fingerprint the active SDK and compiler
+        run: |
+          set -euo pipefail
+          {
+            xcode-select -p
+            xcodebuild -version
+            xcrun --sdk macosx --show-sdk-path
+            xcrun --sdk macosx clang -print-resource-dir
+          } > "$RUNNER_TEMP/toolchain"
+          fingerprint=$(shasum -a 256 "$RUNNER_TEMP/toolchain" | awk '{print $1}')
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+        id: cache
+        with:
+          prefix-key: relay-apple-${{ runner.arch }}-${{ steps.xcode.outputs.fingerprint }}
+
+      # 每个架构成功就上传，另一个架构失败时仍可复用。
+      - id: intel
+        if: needs.inventory.outputs.x86_64 == 'true'
+        timeout-minutes: 48
+        run: bash scripts/relay-apple.sh build x86_64
+      - uses: actions/upload-artifact@v7
+        if: "!cancelled() && steps.intel.outcome == 'success'"
+        with:
+          name: relay-bin-kuku-relay-darwin-x86_64-v${{ needs.inventory.outputs.version }}
+          path: out/x86_64/
+          if-no-files-found: error
+          retention-days: 14
+      - id: arm
+        if: "!cancelled() && steps.cache.outcome == 'success' && needs.inventory.outputs.arm64 == 'true'"
+        timeout-minutes: 48
+        run: bash scripts/relay-apple.sh build arm64
+      - uses: actions/upload-artifact@v7
+        if: "!cancelled() && steps.arm.outcome == 'success'"
+        with:
+          name: relay-bin-kuku-relay-darwin-arm64-v${{ needs.inventory.outputs.version }}
+          path: out/arm64/
+          if-no-files-found: error
+          retention-days: 14

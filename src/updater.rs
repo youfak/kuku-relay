@@ -894,3 +894,252 @@ pub fn promote_pending_update_healthy(
     cfg.last_update_status = Some(status.clone());
     Some(status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn sign_dual_manifest(
+        auth_sk: &SigningKey,
+        cold_sk: &SigningKey,
+        version: &str,
+        arch: &str,
+        download_url: &str,
+        sha256_hex: &str,
+        now_ms: u64,
+    ) -> SignedRelayUpdateManifest {
+        let mut m = SignedRelayUpdateManifest {
+            track: EXPECTED_UPDATE_TRACK.into(),
+            version: version.into(),
+            arch: arch.into(),
+            download_url: download_url.into(),
+            sha256_hex: sha256_hex.into(),
+            file_size_bytes: 2_048_000,
+            issued_at_ms: now_ms - 60_000,
+            expires_at_ms: now_ms + 3_600_000,
+            urgent_security: false,
+            signature_hex: String::new(),
+            release_signature_hex: String::new(),
+        };
+        let auth_msg = build_authority_update_message(&m);
+        m.signature_hex = hex_encode(&auth_sk.sign(auth_msg.as_bytes()).to_bytes());
+        let cold_msg = build_offline_release_message(&m);
+        m.release_signature_hex = hex_encode(&cold_sk.sign(cold_msg.as_bytes()).to_bytes());
+        m
+    }
+
+    #[test]
+    fn updater_gates_4_and_5_enforce_arch_semver_blacklist_origin_and_accept_valid() {
+        let auth_sk = SigningKey::from_bytes(&[0x21u8; 32]);
+        let cold_sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        let auth_pk = hex_encode(auth_sk.verifying_key().as_bytes());
+        let cold_pk = hex_encode(cold_sk.verifying_key().as_bytes());
+        let now_ms = 1_750_000_000_000u64;
+        let good_url = "https://downloads.kukuvm.com/relay/kuku-relay-linux-x86_64";
+        let good_sha = "cd".repeat(32);
+
+        let valid_manifest = sign_dual_manifest(
+            &auth_sk,
+            &cold_sk,
+            "0.2.0.001",
+            "linux-x86_64",
+            good_url,
+            &good_sha,
+            now_ms,
+        );
+
+        // Positive control: valid dual-signed manifest passes all 5 gates.
+        let ok_url = verify_signed_update_manifest_with_ctx(
+            &valid_manifest,
+            &ManifestVerifyContext {
+                authority_pubkey_hex: &auth_pk,
+                offline_release_pubkey_hex: &cold_pk,
+                current_version: "0.1.9.052",
+                expected_arch: "linux-x86_64",
+                blacklisted_sha256: &[],
+                now_ms,
+                allow_test_loopback: false,
+            },
+        )
+        .expect("valid dual-signed manifest must pass all 5 gates");
+        assert_eq!(ok_url.as_str(), good_url);
+
+        // Gate 4a: ArchMismatch on wrong target architecture.
+        assert_eq!(
+            verify_signed_update_manifest_with_ctx(
+                &valid_manifest,
+                &ManifestVerifyContext {
+                    authority_pubkey_hex: &auth_pk,
+                    offline_release_pubkey_hex: &cold_pk,
+                    current_version: "0.1.9.052",
+                    expected_arch: "linux-aarch64",
+                    blacklisted_sha256: &[],
+                    now_ms,
+                    allow_test_loopback: false,
+                },
+            ),
+            Err(UpdateRejectReason::ArchMismatch)
+        );
+
+        // Gate 4a: ArchMismatch on empty expected_arch (unsupported host platform).
+        assert_eq!(
+            verify_signed_update_manifest_with_ctx(
+                &valid_manifest,
+                &ManifestVerifyContext {
+                    authority_pubkey_hex: &auth_pk,
+                    offline_release_pubkey_hex: &cold_pk,
+                    current_version: "0.1.9.052",
+                    expected_arch: "",
+                    blacklisted_sha256: &[],
+                    now_ms,
+                    allow_test_loopback: false,
+                },
+            ),
+            Err(UpdateRejectReason::ArchMismatch)
+        );
+
+        // Gate 4b: NotNewerVersion on equal or older version.
+        for curr in ["0.2.0.001", "0.2.1.000"] {
+            assert_eq!(
+                verify_signed_update_manifest_with_ctx(
+                    &valid_manifest,
+                    &ManifestVerifyContext {
+                        authority_pubkey_hex: &auth_pk,
+                        offline_release_pubkey_hex: &cold_pk,
+                        current_version: curr,
+                        expected_arch: "linux-x86_64",
+                        blacklisted_sha256: &[],
+                        now_ms,
+                        allow_test_loopback: false,
+                    },
+                ),
+                Err(UpdateRejectReason::NotNewerVersion)
+            );
+        }
+
+        // Gate 4c: BlacklistedSha256 rejects previously rolled-back binary (case-insensitive).
+        assert_eq!(
+            verify_signed_update_manifest_with_ctx(
+                &valid_manifest,
+                &ManifestVerifyContext {
+                    authority_pubkey_hex: &auth_pk,
+                    offline_release_pubkey_hex: &cold_pk,
+                    current_version: "0.1.9.052",
+                    expected_arch: "linux-x86_64",
+                    blacklisted_sha256: &[good_sha.to_ascii_uppercase()],
+                    now_ms,
+                    allow_test_loopback: false,
+                },
+            ),
+            Err(UpdateRejectReason::BlacklistedSha256)
+        );
+
+        // Gate 5: UntrustedDownloadOrigin rejects evil mirror even with valid dual signatures!
+        let evil_origin_manifest = sign_dual_manifest(
+            &auth_sk,
+            &cold_sk,
+            "0.2.0.001",
+            "linux-x86_64",
+            "https://evil-mirror.example.com/kuku-relay",
+            &good_sha,
+            now_ms,
+        );
+        assert!(matches!(
+            verify_signed_update_manifest_with_ctx(
+                &evil_origin_manifest,
+                &ManifestVerifyContext {
+                    authority_pubkey_hex: &auth_pk,
+                    offline_release_pubkey_hex: &cold_pk,
+                    current_version: "0.1.9.052",
+                    expected_arch: "linux-x86_64",
+                    blacklisted_sha256: &[],
+                    now_ms,
+                    allow_test_loopback: false,
+                },
+            ),
+            Err(UpdateRejectReason::UntrustedDownloadOrigin(_))
+        ));
+    }
+
+    #[test]
+    fn updater_two_strike_startup_crash_rollback_restores_prev_and_blacklists_sha256() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-relay-rollback-{}-{:032x}",
+            std::process::id(),
+            rand::random::<u128>()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let exe_path = dir.join("kuku-relay");
+        let prev_path = prev_binary_path(&exe_path);
+        std::fs::write(&exe_path, b"NEW_BROKEN_BIN").unwrap();
+        std::fs::write(&prev_path, b"KNOWN_GOOD_PREV_BIN").unwrap();
+
+        let bad_sha = "ef".repeat(32);
+        let mut cfg = crate::ContributedRelayConfig {
+            node_id: "node-rb-1".into(),
+            authority_pubkey_hex: "00".repeat(32),
+            ticket_secret: "sec".into(),
+            cert_json: serde_json::json!({}),
+            heartbeat_url: "https://api.kukuvm.com/hb".into(),
+            heartbeat_token: "tok".into(),
+            listen_port: 17690,
+            max_bandwidth_mbps: 100,
+            auto_update_enabled: true,
+            blacklisted_update_sha256: Vec::new(),
+            pending_update: Some(PendingRelayUpdate {
+                version: "0.2.0.001".into(),
+                sha256_hex: bad_sha.clone(),
+                boot_attempts: 0,
+            }),
+            last_update_status: None,
+        };
+
+        // Strike 1 & Strike 2: ContinueNormal and increment boot_attempts (1, 2).
+        let (act1, mut1) = evaluate_startup_pending_update(&mut cfg, "0.2.0.001", &exe_path).unwrap();
+        assert_eq!(act1, StartupUpdateAction::ContinueNormal);
+        assert!(mut1);
+        assert_eq!(cfg.pending_update.as_ref().unwrap().boot_attempts, 1);
+
+        let (act2, mut2) = evaluate_startup_pending_update(&mut cfg, "0.2.0.001", &exe_path).unwrap();
+        assert_eq!(act2, StartupUpdateAction::ContinueNormal);
+        assert!(mut2);
+        assert_eq!(cfg.pending_update.as_ref().unwrap().boot_attempts, 2);
+
+        // Strike 3 (> MAX_BOOT_ATTEMPTS): atomically restores .prev -> exe, blacklists SHA-256, clears pending.
+        let (act3, mut3) = evaluate_startup_pending_update(&mut cfg, "0.2.0.001", &exe_path).unwrap();
+        assert!(mut3);
+        assert_eq!(
+            act3,
+            StartupUpdateAction::RolledBackAndExit {
+                failed_version: "0.2.0.001".into(),
+                failed_sha256: bad_sha.clone(),
+            }
+        );
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"KNOWN_GOOD_PREV_BIN");
+        assert!(cfg.pending_update.is_none());
+        assert!(cfg.blacklisted_update_sha256.contains(&bad_sha));
+        assert_eq!(
+            cfg.last_update_status.as_deref(),
+            Some("rolled_back_from_v0.2.0.001")
+        );
+
+        // Healthy promotion clears pending_update and records `updated_to_v...`.
+        cfg.pending_update = Some(PendingRelayUpdate {
+            version: "0.2.0.002".into(),
+            sha256_hex: "11".repeat(32),
+            boot_attempts: 1,
+        });
+        assert_eq!(
+            promote_pending_update_healthy(&mut cfg, "0.2.0.002").as_deref(),
+            Some("updated_to_v0.2.0.002")
+        );
+        assert!(cfg.pending_update.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
