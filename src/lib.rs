@@ -5900,6 +5900,12 @@ impl RelayEndpoint {
     }
 }
 
+/// Keepalive cadence for `pump_one_way` (`Issue #132`): worst-case silence gap is
+/// `RELAY_PUMP_PING_INTERVAL_SECS + RELAY_PUMP_PING_IDLE_THRESHOLD_SECS = 20s`,
+/// strictly below the Host's `35s` `standby_inbound_silence_timeout`.
+const RELAY_PUMP_PING_INTERVAL_SECS: u64 = 10;
+const RELAY_PUMP_PING_IDLE_THRESHOLD_SECS: u64 = 10;
+
 #[allow(clippy::too_many_arguments)]
 async fn pump_one_way(
     limits: admin::Limits,
@@ -5918,7 +5924,7 @@ async fn pump_one_way(
     } else {
         None
     };
-    let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
+    let mut ping_iv = tokio::time::interval(Duration::from_secs(RELAY_PUMP_PING_INTERVAL_SECS));
     ping_iv.tick().await;
     let mut last_flush_at = Instant::now();
     let mut write_timer = std::pin::pin!(tokio::time::sleep(WRITE_TIMEOUT));
@@ -6058,10 +6064,11 @@ async fn pump_one_way(
                 }
             }
             _ = ping_iv.tick() => {
-                if last_flush_at.elapsed() >= Duration::from_secs(20)
-                    && !tx.send_keepalive_ping().await
-                {
-                    break;
+                if last_flush_at.elapsed() >= Duration::from_secs(RELAY_PUMP_PING_IDLE_THRESHOLD_SECS) {
+                    if !tx.send_keepalive_ping().await {
+                        break;
+                    }
+                    last_flush_at = Instant::now();
                 }
             }
         }
@@ -10003,5 +10010,17 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         drop(ctrl_ws);
         drop(live_host_ws);
         srv.abort();
+    }
+
+    #[test]
+    fn relay_pump_keepalive_worst_case_silence_strictly_below_host_timeout() {
+        const { assert!(RELAY_PUMP_PING_INTERVAL_SECS > 0) };
+        const { assert!(RELAY_PUMP_PING_IDLE_THRESHOLD_SECS > 0) };
+        const {
+            assert!(
+                RELAY_PUMP_PING_INTERVAL_SECS + RELAY_PUMP_PING_IDLE_THRESHOLD_SECS < 30,
+                "worst-case self-hosted relay keepalive silence must stay strictly below 30s (Host 35s silence timeout)"
+            );
+        }
     }
 }
